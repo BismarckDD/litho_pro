@@ -1,0 +1,6 @@
+/build/
+/build-verify/
+/.qt/
+*.user
+*.user.*
+*.docx
