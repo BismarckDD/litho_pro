@@ -3,6 +3,7 @@
 #include <QApplication>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QIcon>
 #include <QPushButton>
 #include <QSurfaceFormat>
 #include <QTimer>
@@ -20,6 +21,7 @@ int main(int argc, char* argv[])
     application.setApplicationName(QStringLiteral("LithoPro"));
     application.setOrganizationName(QStringLiteral("LithoPro Lab"));
     application.setStyle(QStringLiteral("Fusion"));
+    application.setWindowIcon(QIcon(QStringLiteral(":/branding/lithopro-icon.png")));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("Qt 6 光刻工艺最小闭环"));
@@ -34,6 +36,11 @@ int main(int argc, char* argv[])
         QStringLiteral("把工作流搭建页截图保存到指定文件后退出。"),
         QStringLiteral("file"));
     parser.addOption(workflowScreenshotOption);
+    QCommandLineOption welcomeScreenshotOption(
+        QStringList{QStringLiteral("welcome-screenshot")},
+        QStringLiteral("把启动欢迎页截图保存到指定文件后退出。"),
+        QStringLiteral("file"));
+    parser.addOption(welcomeScreenshotOption);
     parser.process(application);
 
     MainWindow window;
@@ -55,6 +62,12 @@ int main(int argc, char* argv[])
         const QString outputPath = parser.value(workflowScreenshotOption);
         QTimer::singleShot(150, &window, [&window] { window.prepareDemoWorkflow(); });
         QTimer::singleShot(1000, &application, [&application, &window, outputPath] {
+            const bool saved = window.grab().save(outputPath);
+            application.exit(saved ? 0 : 2);
+        });
+    } else if (parser.isSet(welcomeScreenshotOption)) {
+        const QString outputPath = parser.value(welcomeScreenshotOption);
+        QTimer::singleShot(800, &application, [&application, &window, outputPath] {
             const bool saved = window.grab().save(outputPath);
             application.exit(saved ? 0 : 2);
         });

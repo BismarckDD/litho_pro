@@ -10,6 +10,7 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QFrame>
@@ -40,10 +41,12 @@
 #include <QPushButton>
 #include <QSaveFile>
 #include <QSet>
+#include <QSettings>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStatusBar>
+#include <QStandardPaths>
 #include <QTableWidget>
 #include <QTextBrowser>
 #include <QVariantMap>
@@ -55,6 +58,20 @@
 #include <functional>
 
 namespace {
+constexpr int WelcomePageIndex = 0;
+constexpr int WorkflowPageIndex = 1;
+constexpr int ResultsPageIndex = 2;
+
+QVector<MaterialDefinition> defaultMaterialDefinitions()
+{
+    return {
+        {1, QStringLiteral("硅 (Si)"), QColor(QStringLiteral("#6885A5"))},
+        {2, QStringLiteral("二氧化硅 (SiO₂)"), QColor(QStringLiteral("#65C6D4"))},
+        {3, QStringLiteral("正性光刻胶"), QColor(QStringLiteral("#E0A13B"))},
+        {4, QStringLiteral("铝 (Al)"), QColor(QStringLiteral("#CCD3DD"))}
+    };
+}
+
 QSpinBox* nmSpin(int value, int maximum = 1000)
 {
     auto* spin = new QSpinBox;
@@ -149,19 +166,17 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
     setWindowTitle(QStringLiteral("LithoPro · 工作流仿真"));
     resize(1500, 920);
     setMinimumSize(1160, 740);
+    initializeProcessLibrary();
     buildUi();
     populateDefaultMaterials();
     refreshMaterialCombos();
-    addWorkflowStep(WorkflowStepType::Substrate);
-    m_workflow->scene()->clearSelection();
-    if (!m_workflow->nodesInOrder().isEmpty()) {
-        m_workflow->nodesInOrder().first()->setSelected(true);
-        m_workflow->centerOn(QPointF(430, 190));
-    }
+    updateRecentProjects();
+    m_pages->setCurrentIndex(WelcomePageIndex);
 }
 
 void MainWindow::prepareDemoWorkflow()
 {
+    if (!m_hasProject) initializeNewProject(QString());
     const auto existing = m_workflow->nodesInOrder();
     if (existing.size() != 1) return;
     WorkflowNodeItem* substrate = existing.first();
@@ -195,6 +210,7 @@ void MainWindow::prepareDemoWorkflow()
 void MainWindow::buildUi()
 {
     m_pages = new QStackedWidget(this);
+    m_pages->addWidget(buildWelcomePage());
     m_pages->addWidget(buildWorkflowPage());
     m_pages->addWidget(buildResultsPage());
     setCentralWidget(m_pages);
@@ -202,6 +218,10 @@ void MainWindow::buildUi()
     setStyleSheet(QStringLiteral(R"(
       QMainWindow,QWidget{background:#0D1420;color:#DCE7F4;font-family:"Microsoft YaHei UI","Segoe UI";font-size:13px}
       #brand{color:#50E3C2;font-size:21px;font-weight:800;letter-spacing:2px}
+      #welcomeTitle{font-size:34px;font-weight:800;color:#F5F8FC;letter-spacing:1px}
+      #welcomeSubtitle{font-size:15px;color:#8EA4BB}
+      #welcomeCard{background:#111B29;border:1px solid #2B4058;border-radius:14px}
+      #recentPath{color:#8296AD}
       #pageTitle,#snapshotTitle{font-size:24px;font-weight:750;color:#F5F8FC}
       #editorTitle{font-size:19px;font-weight:700;color:#F1F6FB;margin:4px}
       #hint,#subtitle,#snapshotCounter{color:#8296AD}
@@ -229,13 +249,87 @@ void MainWindow::buildUi()
     )"));
 }
 
+QWidget* MainWindow::buildWelcomePage()
+{
+    auto* page = new QWidget;
+    auto* outer = new QVBoxLayout(page);
+    outer->setContentsMargins(60, 42, 60, 42);
+    outer->addStretch();
+
+    auto* card = new QFrame;
+    card->setObjectName(QStringLiteral("welcomeCard"));
+    card->setMaximumWidth(820);
+    auto* layout = new QVBoxLayout(card);
+    layout->setContentsMargins(48, 34, 48, 38);
+    layout->setSpacing(14);
+
+    auto* icon = new QLabel;
+    icon->setAlignment(Qt::AlignCenter);
+    icon->setPixmap(QIcon(QStringLiteral(":/branding/lithopro-icon.png")).pixmap(112, 112));
+    layout->addWidget(icon);
+    auto* title = new QLabel(QStringLiteral("LithoPro"));
+    title->setObjectName(QStringLiteral("welcomeTitle"));
+    title->setAlignment(Qt::AlignCenter);
+    layout->addWidget(title);
+    auto* subtitle = new QLabel(QStringLiteral("光刻工艺工作流与三维材料状态仿真"));
+    subtitle->setObjectName(QStringLiteral("welcomeSubtitle"));
+    subtitle->setAlignment(Qt::AlignCenter);
+    layout->addWidget(subtitle);
+
+    auto* actions = new QHBoxLayout;
+    auto* newButton = primaryButton(QStringLiteral("＋ 新建工程"));
+    auto* openButton = new QPushButton(QStringLiteral("打开工程…"));
+    openButton->setMinimumHeight(38);
+    actions->addStretch();
+    actions->addWidget(newButton);
+    actions->addWidget(openButton);
+    actions->addStretch();
+    layout->addLayout(actions);
+
+    auto* recentTitle = new QLabel(QStringLiteral("最近打开的工程"));
+    recentTitle->setObjectName(QStringLiteral("editorTitle"));
+    layout->addWidget(recentTitle);
+    m_recentProjects = new QListWidget;
+    m_recentProjects->setMinimumHeight(210);
+    m_recentProjects->setAlternatingRowColors(false);
+    layout->addWidget(m_recentProjects);
+    m_openRecentButton = new QPushButton(QStringLiteral("打开所选工程"));
+    m_openRecentButton->setEnabled(false);
+    layout->addWidget(m_openRecentButton, 0, Qt::AlignRight);
+
+    outer->addWidget(card, 0, Qt::AlignHCenter);
+    outer->addStretch();
+
+    const auto openSelected = [this] {
+        QListWidgetItem* item = m_recentProjects->currentItem();
+        if (!item) return;
+        const QString filePath = item->data(Qt::UserRole).toString();
+        if (!filePath.isEmpty()) openProjectPath(filePath);
+    };
+    connect(newButton, &QPushButton::clicked, this, [this] { newProject(); });
+    connect(openButton, &QPushButton::clicked, this, [this] { openProject(); });
+    connect(m_openRecentButton, &QPushButton::clicked, this, openSelected);
+    connect(m_recentProjects, &QListWidget::itemActivated, this,
+            [openSelected](QListWidgetItem*) { openSelected(); });
+    connect(m_recentProjects, &QListWidget::currentItemChanged, this,
+            [this](QListWidgetItem* current) {
+        m_openRecentButton->setEnabled(current
+            && !current->data(Qt::UserRole).toString().isEmpty());
+    });
+    return page;
+}
+
 void MainWindow::buildMenus()
 {
     QMenu* fileMenu = menuBar()->addMenu(QStringLiteral("文件(&F)"));
+    QAction* newAction = fileMenu->addAction(QStringLiteral("新建工程"));
+    newAction->setShortcut(QKeySequence::New);
+    fileMenu->addSeparator();
     QAction* openAction = fileMenu->addAction(QStringLiteral("打开工程…"));
     openAction->setShortcut(QKeySequence::Open);
-    QAction* saveAction = fileMenu->addAction(QStringLiteral("保存工程"));
-    saveAction->setShortcut(QKeySequence::Save);
+    m_saveProjectAction = fileMenu->addAction(QStringLiteral("保存工程"));
+    m_saveProjectAction->setShortcut(QKeySequence::Save);
+    m_saveProjectAction->setEnabled(false);
     fileMenu->addSeparator();
     QAction* exitAction = fileMenu->addAction(QStringLiteral("退出"));
     exitAction->setShortcut(QKeySequence::Quit);
@@ -248,15 +342,22 @@ void MainWindow::buildMenus()
     editMenu->addSeparator();
     QAction* layoutAction = editMenu->addAction(QStringLiteral("自动排列"));
 
+    QMenu* libraryMenu = menuBar()->addMenu(QStringLiteral("库(&L)"));
+    QAction* materialLibraryAction = libraryMenu->addAction(QStringLiteral("材料库…"));
+    QAction* resistLibraryAction = libraryMenu->addAction(QStringLiteral("光刻胶库…"));
+    libraryMenu->addSeparator();
+    QAction* processLibraryAction = libraryMenu->addAction(QStringLiteral("工艺库…"));
+
     QMenu* helpMenu = menuBar()->addMenu(QStringLiteral("帮助(&H)"));
     QAction* guideAction = helpMenu->addAction(QStringLiteral("操作说明"));
     QAction* aboutAction = helpMenu->addAction(QStringLiteral("关于 LithoPro"));
 
+    connect(newAction, &QAction::triggered, this, [this] { newProject(); });
     connect(openAction, &QAction::triggered, this, [this] { openProject(); });
-    connect(saveAction, &QAction::triggered, this, [this] { saveProject(); });
+    connect(m_saveProjectAction, &QAction::triggered, this, [this] { saveProject(); });
     connect(exitAction, &QAction::triggered, qApp, &QApplication::quit);
     connect(selectAllAction, &QAction::triggered, this, [this] {
-        m_pages->setCurrentIndex(0);
+        m_pages->setCurrentIndex(WorkflowPageIndex);
         m_workflow->selectAllNodes();
     });
     connect(deleteAction, &QAction::triggered, this, [this] {
@@ -264,11 +365,22 @@ void MainWindow::buildMenus()
         m_workflow->deleteSelectedNode();
     });
     connect(layoutAction, &QAction::triggered, m_workflow, &WorkflowCanvas::autoLayout);
+    connect(materialLibraryAction, &QAction::triggered, this,
+            [this] { configureMaterialLibrary(false); });
+    connect(resistLibraryAction, &QAction::triggered, this,
+            [this] { configureMaterialLibrary(true); });
+    connect(processLibraryAction, &QAction::triggered, this,
+            [this] { configureProcessLibrary(); });
+    editMenu->setEnabled(false);
+    connect(m_pages, &QStackedWidget::currentChanged, this, [editMenu](int index) {
+        editMenu->setEnabled(index == WorkflowPageIndex);
+    });
     connect(guideAction, &QAction::triggered, this, [this] {
         QMessageBox::information(this, QStringLiteral("操作说明"),
-            QStringLiteral("从左侧拖入工艺节点；在箭头模式下框选或移动节点。\n"
+            QStringLiteral("从左侧拖入工艺节点到工作台；在箭头模式下框选或移动节点。\n"
                            "从输出端口拖到输入端口建立连接。\n"
-                           "双击节点或连线设置属性，右击打开操作菜单。"));
+                           "双击节点或连线设置属性，右击打开操作菜单。\n"
+                           "通过“库”菜单分别配置材料、光刻胶和可选工艺。"));
     });
     connect(aboutAction, &QAction::triggered, this, [this] {
         QMessageBox::about(this, QStringLiteral("关于 LithoPro"),
@@ -276,8 +388,148 @@ void MainWindow::buildMenus()
     });
 }
 
+void MainWindow::newProject()
+{
+    QSettings settings;
+    QString initialDirectory = settings.value(QStringLiteral("lastProjectDirectory")).toString();
+    if (!QDir(initialDirectory).exists())
+        initialDirectory = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+
+    const QString selectedDirectory = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("选择新工程文件夹"), initialDirectory,
+        QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+    if (selectedDirectory.isEmpty()) return;
+
+    const QDir projectDirectory(selectedDirectory);
+    QString projectName = QFileInfo(projectDirectory.absolutePath()).fileName();
+    if (projectName.isEmpty()) projectName = QStringLiteral("LithoProProject");
+    const QString projectPath = projectDirectory.absoluteFilePath(
+        projectName + QStringLiteral(".lithopro.json"));
+
+    if (QFileInfo::exists(projectPath)
+        && QMessageBox::question(
+            this, QStringLiteral("工程文件已存在"),
+            QStringLiteral("所选文件夹中已存在工程文件：\n%1\n\n是否覆盖并新建工程？")
+                .arg(QDir::toNativeSeparators(projectPath)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+        return;
+    }
+
+    if (m_hasProject && QMessageBox::question(
+            this, QStringLiteral("新建工程"),
+            QStringLiteral("当前工程将被关闭。是否继续新建工程？"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+        return;
+    }
+
+    settings.setValue(QStringLiteral("lastProjectDirectory"), projectDirectory.absolutePath());
+    initializeNewProject(projectPath);
+
+    QString error;
+    if (!saveProjectFile(projectPath, &error)) {
+        showError(QStringLiteral("无法在所选文件夹中创建工程文件。\n%1").arg(error));
+        statusBar()->showMessage(QStringLiteral("新工程尚未写入磁盘"), 5000);
+        return;
+    }
+    addRecentProject(projectPath);
+    statusBar()->showMessage(
+        QStringLiteral("已新建工程：%1").arg(QDir::toNativeSeparators(projectPath)), 5000);
+}
+
+void MainWindow::initializeNewProject(const QString& projectPath)
+{
+    m_projectPath = projectPath;
+    m_hasProject = true;
+    m_nextMaterialId = 5;
+    m_materialTable->setRowCount(0);
+    m_resistTable->setRowCount(0);
+    const QVector<MaterialDefinition> materials = defaultMaterialDefinitions();
+    m_simulator.setMaterials(materials);
+    for (const MaterialDefinition& material : materials)
+        addMaterialRow(material, material.id == 3);
+    refreshMaterialCombos();
+    m_workflow->clearWorkflow();
+    addWorkflowStep(WorkflowStepType::Substrate);
+    m_workflow->setInteractionMode(CanvasInteractionMode::Select);
+    m_workflow->resetZoom();
+    m_workflow->scene()->clearSelection();
+    if (!m_workflow->nodesInOrder().isEmpty()) {
+        WorkflowNodeItem* substrate = m_workflow->nodesInOrder().first();
+        substrate->setSelected(true);
+        m_workflow->centerOn(substrate);
+    }
+    m_lastRunLabels.clear();
+    if (m_timeline) m_timeline->clear();
+    m_pages->setCurrentIndex(WorkflowPageIndex);
+    m_saveProjectAction->setEnabled(true);
+    setWindowTitle(projectPath.isEmpty()
+        ? QStringLiteral("未命名工程 · LithoPro")
+        : QStringLiteral("%1 · LithoPro").arg(QFileInfo(projectPath).fileName()));
+}
+
+void MainWindow::updateRecentProjects()
+{
+    if (!m_recentProjects) return;
+    QSettings settings;
+    const QStringList stored = settings.value(QStringLiteral("recentProjects")).toStringList();
+    QStringList valid;
+    for (const QString& path : stored) {
+        const QFileInfo info(path);
+        if (!info.exists() || !info.isFile()) continue;
+        const QString absolutePath = info.absoluteFilePath();
+        bool duplicate = false;
+        for (const QString& existing : valid)
+            if (existing.compare(absolutePath, Qt::CaseInsensitive) == 0) duplicate = true;
+        if (!duplicate) valid.push_back(absolutePath);
+        if (valid.size() == 8) break;
+    }
+    settings.setValue(QStringLiteral("recentProjects"), valid);
+
+    m_recentProjects->clear();
+    if (valid.isEmpty()) {
+        auto* empty = new QListWidgetItem(
+            QStringLiteral("暂无最近工程\n请点击上方“新建工程”开始搭建工作流"));
+        empty->setFlags(Qt::NoItemFlags);
+        empty->setForeground(QColor(QStringLiteral("#8296AD")));
+        empty->setSizeHint(QSize(0, 58));
+        m_recentProjects->addItem(empty);
+        m_openRecentButton->setEnabled(false);
+        return;
+    }
+    const QIcon projectIcon(QStringLiteral(":/branding/lithopro-icon.png"));
+    for (const QString& path : valid) {
+        const QFileInfo info(path);
+        auto* item = new QListWidgetItem(
+            projectIcon, QStringLiteral("%1\n%2").arg(info.fileName(), QDir::toNativeSeparators(path)));
+        item->setData(Qt::UserRole, path);
+        item->setToolTip(path);
+        item->setSizeHint(QSize(0, 58));
+        m_recentProjects->addItem(item);
+    }
+}
+
+void MainWindow::addRecentProject(const QString& filePath)
+{
+    const QString absolutePath = QFileInfo(filePath).absoluteFilePath();
+    QSettings settings;
+    QStringList recent = settings.value(QStringLiteral("recentProjects")).toStringList();
+    for (auto it = recent.begin(); it != recent.end();) {
+        if (it->compare(absolutePath, Qt::CaseInsensitive) == 0) it = recent.erase(it);
+        else ++it;
+    }
+    recent.prepend(absolutePath);
+    while (recent.size() > 8) recent.removeLast();
+    settings.setValue(QStringLiteral("recentProjects"), recent);
+    updateRecentProjects();
+}
+
 void MainWindow::saveProject()
 {
+    if (!m_hasProject) {
+        QMessageBox::information(this, QStringLiteral("保存工程"),
+                                 QStringLiteral("请先新建或打开一个工程。"));
+        return;
+    }
     QString filePath = m_projectPath;
     if (filePath.isEmpty()) {
         filePath = QFileDialog::getSaveFileName(
@@ -294,6 +546,7 @@ void MainWindow::saveProject()
         return;
     }
     m_projectPath = filePath;
+    addRecentProject(filePath);
     setWindowTitle(QStringLiteral("%1 · LithoPro").arg(QFileInfo(filePath).fileName()));
     statusBar()->showMessage(QStringLiteral("工程已保存：%1").arg(filePath), 5000);
 }
@@ -305,14 +558,31 @@ void MainWindow::openProject()
         QStringLiteral("LithoPro 工程 (*.lithopro.json *.json);;所有文件 (*)"));
     if (filePath.isEmpty()) return;
 
+    openProjectPath(filePath);
+}
+
+void MainWindow::openProjectPath(const QString& filePath)
+{
+    const QString absolutePath = QFileInfo(filePath).absoluteFilePath();
+    if (m_hasProject && (m_projectPath.isEmpty()
+        || QFileInfo(m_projectPath).absoluteFilePath().compare(absolutePath, Qt::CaseInsensitive) != 0)) {
+        if (QMessageBox::question(this, QStringLiteral("打开工程"),
+                QStringLiteral("当前工程将被关闭。是否继续打开所选工程？"),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+    }
+
     QString error;
-    if (!loadProjectFile(filePath, &error)) {
+    if (!loadProjectFile(absolutePath, &error)) {
         showError(error);
+        updateRecentProjects();
         return;
     }
-    m_projectPath = filePath;
-    setWindowTitle(QStringLiteral("%1 · LithoPro").arg(QFileInfo(filePath).fileName()));
-    statusBar()->showMessage(QStringLiteral("工程已打开：%1").arg(filePath), 5000);
+    m_projectPath = absolutePath;
+    m_hasProject = true;
+    m_saveProjectAction->setEnabled(true);
+    addRecentProject(absolutePath);
+    setWindowTitle(QStringLiteral("%1 · LithoPro").arg(QFileInfo(absolutePath).fileName()));
+    statusBar()->showMessage(QStringLiteral("工程已打开：%1").arg(absolutePath), 5000);
 }
 
 bool MainWindow::saveProjectFile(const QString& filePath, QString* error) const
@@ -328,11 +598,16 @@ bool MainWindow::saveProjectFile(const QString& filePath, QString* error) const
     root[QStringLiteral("format")] = QStringLiteral("LithoProProject");
     root[QStringLiteral("version")] = 1;
     QJsonArray materialArray;
+    QSet<int> resistIds;
+    for (int row = 0; row < m_resistTable->rowCount(); ++row)
+        resistIds.insert(m_resistTable->item(row, 0)->text().toInt());
     for (const MaterialDefinition& material : materials) {
         materialArray.append(QJsonObject{
             {QStringLiteral("id"), material.id},
             {QStringLiteral("name"), material.name},
-            {QStringLiteral("color"), material.color.name(QColor::HexRgb).toUpper()}
+            {QStringLiteral("color"), material.color.name(QColor::HexRgb).toUpper()},
+            {QStringLiteral("kind"), resistIds.contains(material.id)
+                ? QStringLiteral("resist") : QStringLiteral("material")}
         });
     }
     root[QStringLiteral("materials")] = materialArray;
@@ -357,10 +632,16 @@ bool MainWindow::saveProjectFile(const QString& filePath, QString* error) const
 
     QJsonArray connectionArray;
     for (const WorkflowCanvas::Connection& connection : m_workflow->connections()) {
+        QJsonArray routeArray;
+        for (const QPointF& point : connection.manualPoints) {
+            routeArray.append(QJsonObject{{QStringLiteral("x"), point.x()},
+                                          {QStringLiteral("y"), point.y()}});
+        }
         connectionArray.append(QJsonObject{
             {QStringLiteral("source"), nodeIds.value(connection.source)},
             {QStringLiteral("target"), nodeIds.value(connection.target)},
-            {QStringLiteral("name"), connection.name}
+            {QStringLiteral("name"), connection.name},
+            {QStringLiteral("route"), routeArray}
         });
     }
     root[QStringLiteral("connections")] = connectionArray;
@@ -400,6 +681,7 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
 
     QVector<MaterialDefinition> materials;
     QSet<int> materialIds;
+    QSet<int> resistIds;
     for (const QJsonValue& value : root.value(QStringLiteral("materials")).toArray()) {
         const QJsonObject object = value.toObject();
         MaterialDefinition material{object.value(QStringLiteral("id")).toInt(),
@@ -411,6 +693,12 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
             return false;
         }
         materialIds.insert(material.id);
+        const QString kind = object.value(QStringLiteral("kind")).toString();
+        if (kind == QStringLiteral("resist") || (kind.isEmpty()
+            && (material.id == 3 || material.name.contains(QStringLiteral("光刻胶"))
+                || material.name.contains(QStringLiteral("resist"), Qt::CaseInsensitive)))) {
+            resistIds.insert(material.id);
+        }
         materials.push_back(material);
     }
     if (materials.size() < 2) {
@@ -434,17 +722,25 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
         const QString id = object.value(QStringLiteral("id")).toString().trimmed();
         const int typeValue = object.value(QStringLiteral("type")).toInt(-1);
         if (id.isEmpty() || nodeIds.contains(id) || typeValue < 0
-            || typeValue > static_cast<int>(WorkflowStepType::Etch)
+            || typeValue > static_cast<int>(WorkflowStepType::Planarization)
             || !object.value(QStringLiteral("parameters")).isObject()) {
             if (error) *error = QStringLiteral("工程包含无效或重复的节点定义。");
             return false;
         }
         const auto type = static_cast<WorkflowStepType>(typeValue);
+        const QVariantMap parameters = object.value(QStringLiteral("parameters")).toObject().toVariantMap();
         if (type == WorkflowStepType::Substrate) ++substrateCount;
+        const int referencedResist = type == WorkflowStepType::Coat
+            ? parameters.value("material").toInt()
+            : parameters.value("resist").toInt();
+        if ((type == WorkflowStepType::Coat || type == WorkflowStepType::Exposure
+             || type == WorkflowStepType::Etch) && materialIds.contains(referencedResist)) {
+            resistIds.insert(referencedResist);
+        }
         nodeIds.insert(id);
         nodeTypes.insert(id, type);
         nodeRecords.push_back({id, type, object.value(QStringLiteral("title")).toString(),
-                               object.value(QStringLiteral("parameters")).toObject().toVariantMap(),
+                               parameters,
                                QPointF(object.value(QStringLiteral("x")).toDouble(),
                                        object.value(QStringLiteral("y")).toDouble())});
     }
@@ -453,7 +749,12 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
         return false;
     }
 
-    struct ConnectionRecord { QString source; QString target; QString name; };
+    struct ConnectionRecord {
+        QString source;
+        QString target;
+        QString name;
+        QVector<QPointF> manualPoints;
+    };
     QVector<ConnectionRecord> connectionRecords;
     QSet<QString> targets;
     QHash<QString, QStringList> children;
@@ -468,8 +769,15 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
         }
         targets.insert(target);
         children[source].push_back(target);
+        QVector<QPointF> manualPoints;
+        for (const QJsonValue& pointValue : object.value(QStringLiteral("route")).toArray()) {
+            const QJsonObject point = pointValue.toObject();
+            manualPoints.push_back(QPointF(point.value(QStringLiteral("x")).toDouble(),
+                                           point.value(QStringLiteral("y")).toDouble()));
+        }
         connectionRecords.push_back({source, target,
-                                     object.value(QStringLiteral("name")).toString()});
+                                     object.value(QStringLiteral("name")).toString(),
+                                     manualPoints});
     }
 
     QHash<QString, int> visitState;
@@ -489,10 +797,19 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
         }
     }
 
+    int bulkMaterialCount = 0;
+    for (const MaterialDefinition& material : materials)
+        if (!resistIds.contains(material.id)) ++bulkMaterialCount;
+    if (bulkMaterialCount == 0 || resistIds.isEmpty()) {
+        if (error) *error = QStringLiteral("工程必须至少包含一种材料和一种光刻胶。");
+        return false;
+    }
+
     m_materialTable->setRowCount(0);
+    m_resistTable->setRowCount(0);
     m_nextMaterialId = 1;
     for (const MaterialDefinition& material : materials) {
-        addMaterialRow(material);
+        addMaterialRow(material, resistIds.contains(material.id));
         m_nextMaterialId = std::max(m_nextMaterialId, material.id + 1);
     }
     refreshMaterialCombos();
@@ -509,7 +826,7 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
     for (const ConnectionRecord& record : connectionRecords) {
         QString connectionError;
         if (!m_workflow->connectNodes(loadedNodes.value(record.source), loadedNodes.value(record.target),
-                                      &connectionError, record.name)) {
+                                      &connectionError, record.name, record.manualPoints)) {
             if (error) *error = QStringLiteral("恢复连接失败：%1").arg(connectionError);
             return false;
         }
@@ -518,7 +835,7 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
     if (substrate) substrate->setSelected(true);
     m_workflow->resetZoom();
     m_workflow->centerOn(m_workflow->scene()->itemsBoundingRect().center());
-    m_pages->setCurrentIndex(0);
+    m_pages->setCurrentIndex(WorkflowPageIndex);
     return true;
 }
 
@@ -531,51 +848,45 @@ QWidget* MainWindow::buildWorkflowPage()
     auto* splitter = new QSplitter(Qt::Horizontal);
     root->addWidget(splitter, 1);
 
+    const auto createLibraryTable = [page](const QString& nameHeader) {
+        auto* table = new QTableWidget(0, 3, page);
+        table->setHorizontalHeaderLabels(
+            {QStringLiteral("ID"), nameHeader, QStringLiteral("颜色")});
+        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        table->verticalHeader()->hide();
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->hide();
+        return table;
+    };
+    m_materialTable = createLibraryTable(QStringLiteral("材料"));
+    m_resistTable = createLibraryTable(QStringLiteral("光刻胶"));
+
     auto* library = new QWidget;
     auto* libraryLayout = new QVBoxLayout(library);
-    auto* materials = new QGroupBox(QStringLiteral("材料库"));
-    auto* materialsLayout = new QVBoxLayout(materials);
-    m_materialTable = new QTableWidget(0, 3);
-    m_materialTable->setHorizontalHeaderLabels({QStringLiteral("ID"),QStringLiteral("材料"),QStringLiteral("颜色")});
-    m_materialTable->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);
-    m_materialTable->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);
-    m_materialTable->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);
-    m_materialTable->verticalHeader()->hide();
-    m_materialTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    materialsLayout->addWidget(m_materialTable);
-    auto* materialButtons = new QHBoxLayout;
-    auto* addMaterialButton = new QPushButton(QStringLiteral("＋ 材料"));
-    auto* removeMaterialButton = new QPushButton(QStringLiteral("－ 删除"));
-    materialButtons->addWidget(addMaterialButton); materialButtons->addWidget(removeMaterialButton);
-    materialsLayout->addLayout(materialButtons);
-    libraryLayout->addWidget(materials,1);
-
-    auto* palette = new QGroupBox(QStringLiteral("可选工艺（拖到右侧画布）"));
+    auto* palette = new QGroupBox(QStringLiteral("可选工艺（拖到右侧工作台）"));
     auto* paletteLayout = new QVBoxLayout(palette);
-    auto* paletteList = new ProcessPaletteList;
-    const std::array<std::pair<WorkflowStepType,QString>,4> types{{
-      {WorkflowStepType::Deposition,QStringLiteral("材料沉积")},
-      {WorkflowStepType::Coat,QStringLiteral("涂光刻胶")},
-      {WorkflowStepType::Exposure,QStringLiteral("曝光（光源与掩膜）")},
-      {WorkflowStepType::Etch,QStringLiteral("刻蚀")}}};
-    for (const auto& [type,text] : types) {
-        auto* item = new QListWidgetItem(QStringLiteral("  ▣  %1").arg(text));
-        item->setData(Qt::UserRole, static_cast<int>(type));
-        item->setSizeHint(QSize(0, 48));
-        paletteList->addItem(item);
-    }
-    paletteLayout->addWidget(paletteList);
-    auto* dragHint = new QLabel(QStringLiteral("拖动工艺方块到画布；从输出端口拖到下游输入端口建立连接。单击选择，双击设置属性，右击打开操作菜单。"));
+    m_processPalette = new ProcessPaletteList;
+    m_processPalette->setMinimumHeight(310);
+    m_processPalette->processTitle = [this](WorkflowStepType type) { return stepName(type); };
+    refreshProcessPalette();
+    paletteLayout->addWidget(m_processPalette);
+    auto* dragHint = new QLabel(QStringLiteral("拖动工艺方块到工作台；从输出端口拖到下游输入端口建立连接。单击选择，双击设置属性，右击打开操作菜单。"));
     dragHint->setObjectName(QStringLiteral("hint"));
     dragHint->setWordWrap(true);
     paletteLayout->addWidget(dragHint);
-    libraryLayout->addWidget(palette);
+    libraryLayout->addWidget(palette, 1);
+    auto* libraryHint = new QLabel(QStringLiteral("材料、光刻胶和可选工艺请通过菜单栏“库”分别配置。"));
+    libraryHint->setObjectName(QStringLiteral("hint"));
+    libraryHint->setWordWrap(true);
+    libraryLayout->addWidget(libraryHint);
     splitter->addWidget(library);
 
     auto* workArea = new QWidget;
     auto* workLayout = new QVBoxLayout(workArea);
     auto* canvasHeader = new QHBoxLayout;
-    auto* flowLabel = new QLabel(QStringLiteral("工作流画布"));
+    auto* flowLabel = new QLabel(QStringLiteral("工作台"));
     flowLabel->setObjectName(QStringLiteral("editorTitle"));
     canvasHeader->addWidget(flowLabel);
     canvasHeader->addStretch();
@@ -585,7 +896,7 @@ QWidget* MainWindow::buildWorkflowPage()
     panButton->setFixedSize(40, 40);
     panButton->setAccessibleName(QStringLiteral("手形工具"));
     panButton->setCheckable(true);
-    panButton->setToolTip(QStringLiteral("手形工具：拖动画布"));
+    panButton->setToolTip(QStringLiteral("手形工具：拖动工作台"));
     auto* selectButton = new QPushButton;
     selectButton->setIcon(canvasToolIcon(CanvasToolIcon::Select));
     selectButton->setIconSize(QSize(24, 24));
@@ -593,24 +904,29 @@ QWidget* MainWindow::buildWorkflowPage()
     selectButton->setAccessibleName(QStringLiteral("选择工具"));
     selectButton->setCheckable(true);
     selectButton->setChecked(true);
-    selectButton->setToolTip(QStringLiteral("选择工具：选择、框选和移动节点"));
+    selectButton->setToolTip(QStringLiteral("选择工具：在工作台选择、框选和移动节点"));
     auto* interactionGroup = new QButtonGroup(page);
     interactionGroup->setExclusive(true);
     interactionGroup->addButton(panButton);
     interactionGroup->addButton(selectButton);
     auto* zoomOutButton = new QPushButton(QStringLiteral("－"));
-    zoomOutButton->setToolTip(QStringLiteral("缩小画布（也可 Ctrl+滚轮）"));
+    zoomOutButton->setToolTip(QStringLiteral("缩小工作台（也可 Ctrl+滚轮）"));
     auto* resetZoomButton = new QPushButton(QStringLiteral("100%"));
     resetZoomButton->setToolTip(QStringLiteral("恢复 100% 缩放"));
     auto* zoomInButton = new QPushButton(QStringLiteral("＋"));
-    zoomInButton->setToolTip(QStringLiteral("放大画布（也可 Ctrl+滚轮）"));
+    zoomInButton->setToolTip(QStringLiteral("放大工作台（也可 Ctrl+滚轮）"));
     auto* layoutButton = new QPushButton(QStringLiteral("自动排列"));
+    auto* simulate = primaryButton(QStringLiteral("▶ 开始仿真"));
+    simulate->setObjectName(QStringLiteral("simulate"));
+    simulate->setToolTip(QStringLiteral("按照当前拓扑连接顺序开始仿真"));
     canvasHeader->addWidget(panButton);
     canvasHeader->addWidget(selectButton);
     canvasHeader->addWidget(zoomOutButton);
     canvasHeader->addWidget(resetZoomButton);
     canvasHeader->addWidget(zoomInButton);
     canvasHeader->addWidget(layoutButton);
+    canvasHeader->addSpacing(6);
+    canvasHeader->addWidget(simulate);
     workLayout->addLayout(canvasHeader);
     m_workflow = new WorkflowCanvas;
     m_workflow->defaultParameters = [this](WorkflowStepType type) { return defaultParameters(type); };
@@ -618,7 +934,7 @@ QWidget* MainWindow::buildWorkflowPage()
     m_workflow->nodePropertiesRequested = [this](WorkflowNodeItem* node) {
         openNodeProperties(node);
     };
-    paletteList->processReleased = [this](WorkflowStepType type, const QPoint& globalPosition) {
+    m_processPalette->processReleased = [this](WorkflowStepType type, const QPoint& globalPosition) {
         const QPoint viewportPosition = m_workflow->viewport()->mapFromGlobal(globalPosition);
         if (!m_workflow->viewport()->rect().contains(viewportPosition)) return;
         QPointF position = m_workflow->mapToScene(viewportPosition) - QPointF(92, 50);
@@ -631,16 +947,10 @@ QWidget* MainWindow::buildWorkflowPage()
     buildNodeEditor();
     m_nodeEditors->setParent(page);
     m_nodeEditors->hide();
-    auto* simulate = primaryButton(QStringLiteral("▶ 按拓扑连接开始仿真"));
-    simulate->setObjectName(QStringLiteral("simulate"));
-    workLayout->addWidget(simulate);
     splitter->addWidget(workArea);
     splitter->setSizes({330, 1050});
 
-    connect(addMaterialButton,&QPushButton::clicked,this,[this]{addMaterial();});
-    connect(removeMaterialButton,&QPushButton::clicked,this,[this]{removeMaterial();});
-    connect(m_materialTable,&QTableWidget::cellDoubleClicked,this,[this](int r,int c){if(c==2)chooseMaterialColor(r);});
-    connect(paletteList,&QListWidget::itemDoubleClicked,this,[this](QListWidgetItem* item){
+    connect(m_processPalette,&QListWidget::itemDoubleClicked,this,[this](QListWidgetItem* item){
         addWorkflowStep(static_cast<WorkflowStepType>(item->data(Qt::UserRole).toInt()));
     });
     connect(panButton,&QPushButton::clicked,this,[this]{
@@ -684,6 +994,8 @@ QWidget* MainWindow::buildNodeEditor()
     m_source->setCurrentText(QStringLiteral("KrF"));
     m_wavelength = new QDoubleSpinBox; m_wavelength->setRange(1,1000); m_wavelength->setSuffix(QStringLiteral(" nm")); m_wavelength->setValue(248);
     m_dose = new QDoubleSpinBox; m_dose->setRange(0.1,1000); m_dose->setSuffix(QStringLiteral(" mJ/cm²")); m_dose->setValue(25);
+    m_resistSidewallAngle = new QDoubleSpinBox; m_resistSidewallAngle->setRange(60,89.5); m_resistSidewallAngle->setSingleStep(0.5); m_resistSidewallAngle->setSuffix(QStringLiteral("°")); m_resistSidewallAngle->setValue(85);
+    m_resistEdgeRoughness = new QDoubleSpinBox; m_resistEdgeRoughness->setRange(0,100); m_resistEdgeRoughness->setSingleStep(5); m_resistEdgeRoughness->setSuffix(QStringLiteral(" nm")); m_resistEdgeRoughness->setValue(25);
     m_maskPattern = new QComboBox;
     m_maskPattern->addItem(QStringLiteral("线 / 空阵列"),static_cast<int>(MaskPattern::LineSpace));
     m_maskPattern->addItem(QStringLiteral("接触孔阵列"),static_cast<int>(MaskPattern::ContactArray));
@@ -691,13 +1003,32 @@ QWidget* MainWindow::buildNodeEditor()
     m_pitch=nmSpin(400,800); m_opening=nmSpin(200,750);
     form->addRow(QStringLiteral("光刻胶"),m_exposureResist); form->addRow(QStringLiteral("光源"),m_source);
     form->addRow(QStringLiteral("波长"),m_wavelength); form->addRow(QStringLiteral("曝光剂量"),m_dose);
+    form->addRow(QStringLiteral("胶侧壁角"),m_resistSidewallAngle); form->addRow(QStringLiteral("线边粗糙度"),m_resistEdgeRoughness);
     form->addRow(QStringLiteral("掩膜图形"),m_maskPattern); form->addRow(QStringLiteral("节距"),m_pitch); form->addRow(QStringLiteral("开口"),m_opening);
     m_nodeEditors->addWidget(exposure);
 
     QWidget* etch = editorPage(QStringLiteral("刻蚀"),&form);
     m_etchTarget=new QComboBox; m_etchResist=new QComboBox; m_etchDepth=nmSpin(150,500);
+    m_etchSidewallAngle = new QDoubleSpinBox; m_etchSidewallAngle->setRange(60,89.5); m_etchSidewallAngle->setSingleStep(0.5); m_etchSidewallAngle->setSuffix(QStringLiteral("°")); m_etchSidewallAngle->setValue(82);
+    m_etchDepthNonuniformity = new QDoubleSpinBox; m_etchDepthNonuniformity->setRange(0,30); m_etchDepthNonuniformity->setSingleStep(1); m_etchDepthNonuniformity->setSuffix(QStringLiteral(" %")); m_etchDepthNonuniformity->setValue(8);
+    m_etchSidewallRoughness = new QDoubleSpinBox; m_etchSidewallRoughness->setRange(0,100); m_etchSidewallRoughness->setSingleStep(5); m_etchSidewallRoughness->setSuffix(QStringLiteral(" nm")); m_etchSidewallRoughness->setValue(25);
     form->addRow(QStringLiteral("目标材料"),m_etchTarget); form->addRow(QStringLiteral("掩膜光刻胶"),m_etchResist); form->addRow(QStringLiteral("刻蚀深度"),m_etchDepth);
+    form->addRow(QStringLiteral("刻蚀侧壁角"),m_etchSidewallAngle); form->addRow(QStringLiteral("深度非均匀性"),m_etchDepthNonuniformity); form->addRow(QStringLiteral("侧壁粗糙度"),m_etchSidewallRoughness);
     m_nodeEditors->addWidget(etch);
+
+    QWidget* planarization = editorPage(QStringLiteral("平坦化"),&form);
+    m_planarizationOverPolish = new QSpinBox;
+    m_planarizationOverPolish->setRange(0, 500);
+    m_planarizationOverPolish->setSingleStep(50);
+    m_planarizationOverPolish->setSuffix(QStringLiteral(" nm"));
+    m_planarizationOverPolish->setSpecialValueText(QStringLiteral("0 nm（不过抛）"));
+    auto* planarizationHint = new QLabel(
+        QStringLiteral("自动以当前最低顶面为停止面，将高出的材料磨平；过抛深度用于找平后继续均匀去除。"));
+    planarizationHint->setObjectName(QStringLiteral("hint"));
+    planarizationHint->setWordWrap(true);
+    form->addRow(QStringLiteral("过抛深度"), m_planarizationOverPolish);
+    form->addRow(QString(), planarizationHint);
+    m_nodeEditors->addWidget(planarization);
 
     connect(m_source,&QComboBox::currentTextChanged,this,[this](const QString& source){
         if(m_loadingNode)return;
@@ -718,23 +1049,376 @@ QWidget* MainWindow::buildResultsPage()
     auto* legend=new QWidget;m_legendLayout=new QHBoxLayout(legend);m_legendLayout->setContentsMargins(4,0,4,0);root->addWidget(legend);
     auto* lower=new QSplitter(Qt::Horizontal);auto* timeBox=new QGroupBox(QStringLiteral("工作流快照"));auto* timeLayout=new QVBoxLayout(timeBox);m_timeline=new QListWidget;timeLayout->addWidget(m_timeline);lower->addWidget(timeBox);
     auto* detailsBox=new QGroupBox(QStringLiteral("当前步骤参数与 Mock 指标"));auto* detailsLayout=new QVBoxLayout(detailsBox);m_details=new QTextBrowser;detailsLayout->addWidget(m_details);lower->addWidget(detailsBox);lower->setSizes({430,800});lower->setMinimumHeight(190);root->addWidget(lower);
-    connect(back,&QPushButton::clicked,this,[this]{m_pages->setCurrentIndex(0);});connect(rerun,&QPushButton::clicked,this,[this]{simulateWorkflow();});connect(camera,&QPushButton::clicked,m_view,&ProcessView3D::resetCamera);
+    connect(back,&QPushButton::clicked,this,[this]{m_pages->setCurrentIndex(WorkflowPageIndex);});connect(rerun,&QPushButton::clicked,this,[this]{simulateWorkflow();});connect(camera,&QPushButton::clicked,m_view,&ProcessView3D::resetCamera);
     connect(m_timeline,&QListWidget::currentRowChanged,this,[this](int row){showSnapshot(row);});return page;
 }
 
-void MainWindow::populateDefaultMaterials(){for(const auto& m:m_simulator.materials())addMaterialRow(m);}
-void MainWindow::addMaterialRow(const MaterialDefinition& m){int r=m_materialTable->rowCount();m_materialTable->insertRow(r);auto* id=new QTableWidgetItem(QString::number(m.id));id->setFlags(id->flags()&~Qt::ItemIsEditable);m_materialTable->setItem(r,0,id);m_materialTable->setItem(r,1,new QTableWidgetItem(m.name));auto* c=new QTableWidgetItem(m.color.name().toUpper());c->setBackground(m.color);c->setForeground(m.color.lightnessF()>.55?Qt::black:Qt::white);c->setTextAlignment(Qt::AlignCenter);m_materialTable->setItem(r,2,c);}
+void MainWindow::initializeProcessLibrary()
+{
+    const std::array<std::pair<WorkflowStepType, QString>, 5> defaults{{
+        {WorkflowStepType::Deposition, QStringLiteral("材料沉积")},
+        {WorkflowStepType::Coat, QStringLiteral("涂光刻胶")},
+        {WorkflowStepType::Exposure, QStringLiteral("曝光（光源与掩膜）")},
+        {WorkflowStepType::Etch, QStringLiteral("刻蚀")},
+        {WorkflowStepType::Planarization, QStringLiteral("平坦化")}
+    }};
+    QSettings settings;
+    for (const auto& [type, defaultName] : defaults) {
+        const int id = static_cast<int>(type);
+        const QString prefix = QStringLiteral("processLibrary/%1/").arg(id);
+        QString name = settings.value(prefix + QStringLiteral("name"), defaultName).toString().trimmed();
+        if (name.isEmpty()) name = defaultName;
+        m_processNames[id] = name;
+        if (settings.value(prefix + QStringLiteral("enabled"), true).toBool())
+            m_enabledProcessTypes.insert(id);
+    }
+    if (m_enabledProcessTypes.isEmpty()) {
+        for (const auto& [type, name] : defaults) {
+            Q_UNUSED(name)
+            m_enabledProcessTypes.insert(static_cast<int>(type));
+        }
+    }
+}
 
-QVector<MaterialDefinition> MainWindow::readMaterials(QString* error)const{QVector<MaterialDefinition> out;for(int r=0;r<m_materialTable->rowCount();++r){int id=m_materialTable->item(r,0)->text().toInt();QString name=m_materialTable->item(r,1)->text().trimmed();QColor color(m_materialTable->item(r,2)->text());if(id<=0||name.isEmpty()||!color.isValid()){*error=QStringLiteral("材料表第 %1 行无效。").arg(r+1);return{};}out.push_back({id,name,color});}if(out.size()<2){*error=QStringLiteral("至少需要两种材料。");return{};}return out;}
+void MainWindow::refreshProcessPalette()
+{
+    if (!m_processPalette) return;
+    m_processPalette->clear();
+    const std::array<WorkflowStepType, 5> types{
+        WorkflowStepType::Deposition, WorkflowStepType::Coat, WorkflowStepType::Exposure,
+        WorkflowStepType::Etch, WorkflowStepType::Planarization};
+    for (WorkflowStepType type : types) {
+        const int id = static_cast<int>(type);
+        if (!m_enabledProcessTypes.contains(id)) continue;
+        auto* item = new QListWidgetItem(QStringLiteral("  ▣  %1").arg(stepName(type)));
+        item->setData(Qt::UserRole, id);
+        item->setSizeHint(QSize(0, 48));
+        m_processPalette->addItem(item);
+    }
+}
 
-void MainWindow::refreshMaterialCombos(){for(QComboBox* combo:{m_baseMaterial,m_depositMaterial,m_coatMaterial,m_exposureResist,m_etchTarget,m_etchResist}){int old=combo->count()?combo->currentData().toInt():0;combo->clear();for(int r=0;r<m_materialTable->rowCount();++r)combo->addItem(m_materialTable->item(r,1)->text(),m_materialTable->item(r,0)->text().toInt());int index=combo->findData(old);combo->setCurrentIndex(index>=0?index:0);}m_depositMaterial->setCurrentIndex(std::min(1,m_depositMaterial->count()-1));m_coatMaterial->setCurrentIndex(std::min(2,m_coatMaterial->count()-1));m_exposureResist->setCurrentIndex(std::min(2,m_exposureResist->count()-1));m_etchTarget->setCurrentIndex(std::min(1,m_etchTarget->count()-1));m_etchResist->setCurrentIndex(std::min(2,m_etchResist->count()-1));}
+void MainWindow::configureProcessLibrary()
+{
+    const std::array<WorkflowStepType, 5> types{
+        WorkflowStepType::Deposition, WorkflowStepType::Coat, WorkflowStepType::Exposure,
+        WorkflowStepType::Etch, WorkflowStepType::Planarization};
+    const std::array<QString, 5> defaults{
+        QStringLiteral("材料沉积"), QStringLiteral("涂光刻胶"),
+        QStringLiteral("曝光（光源与掩膜）"), QStringLiteral("刻蚀"),
+        QStringLiteral("平坦化")};
 
-void MainWindow::chooseMaterialColor(int row){auto* item=m_materialTable->item(row,2);QColor c=QColorDialog::getColor(QColor(item->text()),this,QStringLiteral("材料颜色"));if(c.isValid()){item->setText(c.name().toUpper());item->setBackground(c);item->setForeground(c.lightnessF()>.55?Qt::black:Qt::white);}}
-void MainWindow::addMaterial(){bool ok=false;QString name=QInputDialog::getText(this,QStringLiteral("添加材料"),QStringLiteral("名称："),QLineEdit::Normal,{},&ok).trimmed();if(!ok||name.isEmpty())return;QColor c=QColorDialog::getColor(QColor("#8B7CF6"),this);if(!c.isValid())return;addMaterialRow({m_nextMaterialId++,name,c});refreshMaterialCombos();}
-void MainWindow::removeMaterial(){int r=m_materialTable->currentRow();if(r<0)return;if(m_materialTable->rowCount()<=2){showError(QStringLiteral("至少保留两种材料。"));return;}m_materialTable->removeRow(r);refreshMaterialCombos();}
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("配置工艺库"));
+    dialog.resize(560, 440);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* hint = new QLabel(QStringLiteral("启用的工艺会显示在工作台左侧；修改名称只影响之后新建的节点。"));
+    hint->setObjectName(QStringLiteral("hint"));
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    auto* table = new QTableWidget(static_cast<int>(types.size()), 2, &dialog);
+    table->setHorizontalHeaderLabels({QStringLiteral("启用"), QStringLiteral("工艺名称")});
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    table->verticalHeader()->hide();
+    for (int row = 0; row < static_cast<int>(types.size()); ++row) {
+        const int id = static_cast<int>(types[row]);
+        auto* enabled = new QTableWidgetItem;
+        enabled->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+        enabled->setCheckState(m_enabledProcessTypes.contains(id) ? Qt::Checked : Qt::Unchecked);
+        enabled->setTextAlignment(Qt::AlignCenter);
+        table->setItem(row, 0, enabled);
+        table->setItem(row, 1, new QTableWidgetItem(m_processNames.value(id, defaults[row])));
+    }
+    layout->addWidget(table, 1);
+    auto* buttons = new QDialogButtonBox(
+        QDialogButtonBox::RestoreDefaults | QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked,
+            &dialog, [table, &defaults] {
+        for (int row = 0; row < static_cast<int>(defaults.size()); ++row) {
+            table->item(row, 0)->setCheckState(Qt::Checked);
+            table->item(row, 1)->setText(defaults[row]);
+        }
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [this, table, &dialog, &types] {
+        QSet<int> enabledTypes;
+        QMap<int, QString> names;
+        for (int row = 0; row < static_cast<int>(types.size()); ++row) {
+            const QString name = table->item(row, 1)->text().trimmed();
+            if (name.isEmpty()) {
+                QMessageBox::warning(&dialog, QStringLiteral("工艺库"),
+                                     QStringLiteral("工艺名称不能为空。"));
+                return;
+            }
+            const int id = static_cast<int>(types[row]);
+            names[id] = name;
+            if (table->item(row, 0)->checkState() == Qt::Checked) enabledTypes.insert(id);
+        }
+        if (enabledTypes.isEmpty()) {
+            QMessageBox::warning(&dialog, QStringLiteral("工艺库"),
+                                 QStringLiteral("至少需要启用一种工艺。"));
+            return;
+        }
+        m_processNames = names;
+        m_enabledProcessTypes = enabledTypes;
+        QSettings settings;
+        for (WorkflowStepType type : types) {
+            const int id = static_cast<int>(type);
+            const QString prefix = QStringLiteral("processLibrary/%1/").arg(id);
+            settings.setValue(prefix + QStringLiteral("name"), m_processNames.value(id));
+            settings.setValue(prefix + QStringLiteral("enabled"),
+                              m_enabledProcessTypes.contains(id));
+        }
+        refreshProcessPalette();
+        dialog.accept();
+        statusBar()->showMessage(QStringLiteral("工艺库配置已更新"), 3000);
+    });
+    dialog.exec();
+}
 
-QString MainWindow::stepName(WorkflowStepType t)const{switch(t){case WorkflowStepType::Substrate:return QStringLiteral("设置基底材料");case WorkflowStepType::Deposition:return QStringLiteral("材料沉积");case WorkflowStepType::Coat:return QStringLiteral("涂光刻胶");case WorkflowStepType::Exposure:return QStringLiteral("曝光（光源与掩膜）");case WorkflowStepType::Etch:return QStringLiteral("刻蚀");}return{};}
-QVariantMap MainWindow::defaultParameters(WorkflowStepType t)const{QVariantMap p;if(t==WorkflowStepType::Substrate){p["material"]=1;p["thickness"]=300;}else if(t==WorkflowStepType::Deposition){p["material"]=2;p["thickness"]=150;p["strip"]=true;}else if(t==WorkflowStepType::Coat){p["material"]=3;p["thickness"]=200;}else if(t==WorkflowStepType::Exposure){p["resist"]=3;p["source"]="KrF";p["wavelength"]=248.0;p["dose"]=25.0;p["pattern"]=0;p["pitch"]=400;p["opening"]=200;}else{p["target"]=2;p["resist"]=3;p["depth"]=150;}return p;}
+void MainWindow::configureMaterialLibrary(bool resistLibrary)
+{
+    if (!m_hasProject) {
+        QMessageBox::information(this, QStringLiteral("配置库"),
+                                 QStringLiteral("请先新建或打开一个工程。"));
+        return;
+    }
+    QTableWidget* source = resistLibrary ? m_resistTable : m_materialTable;
+    const QString libraryName = resistLibrary ? QStringLiteral("光刻胶库") : QStringLiteral("材料库");
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("配置%1").arg(libraryName));
+    dialog.resize(680, 500);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* hint = new QLabel(resistLibrary
+        ? QStringLiteral("光刻胶仅用于涂胶、曝光和刻蚀掩膜参数。")
+        : QStringLiteral("材料用于基底、沉积和刻蚀目标，不与光刻胶混用。"));
+    hint->setObjectName(QStringLiteral("hint"));
+    layout->addWidget(hint);
+    auto* table = new QTableWidget(0, 3, &dialog);
+    table->setHorizontalHeaderLabels(
+        {QStringLiteral("ID"), resistLibrary ? QStringLiteral("光刻胶") : QStringLiteral("材料"),
+         QStringLiteral("颜色")});
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    table->verticalHeader()->hide();
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+
+    const auto appendRow = [table](int id, const QString& name, const QColor& color) {
+        const int row = table->rowCount();
+        table->insertRow(row);
+        auto* idItem = new QTableWidgetItem(QString::number(id));
+        idItem->setFlags(idItem->flags() & ~Qt::ItemIsEditable);
+        table->setItem(row, 0, idItem);
+        table->setItem(row, 1, new QTableWidgetItem(name));
+        auto* colorItem = new QTableWidgetItem(color.name().toUpper());
+        colorItem->setBackground(color);
+        colorItem->setForeground(color.lightnessF() > .55 ? Qt::black : Qt::white);
+        colorItem->setTextAlignment(Qt::AlignCenter);
+        table->setItem(row, 2, colorItem);
+    };
+    for (int row = 0; row < source->rowCount(); ++row) {
+        appendRow(source->item(row, 0)->text().toInt(), source->item(row, 1)->text(),
+                  QColor(source->item(row, 2)->text()));
+    }
+    layout->addWidget(table, 1);
+    auto* rowButtons = new QHBoxLayout;
+    auto* addButton = new QPushButton(
+        resistLibrary ? QStringLiteral("＋ 光刻胶") : QStringLiteral("＋ 材料"));
+    auto* removeButton = new QPushButton(QStringLiteral("－ 删除"));
+    rowButtons->addWidget(addButton);
+    rowButtons->addWidget(removeButton);
+    rowButtons->addStretch();
+    layout->addLayout(rowButtons);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+
+    connect(table, &QTableWidget::cellDoubleClicked, &dialog,
+            [table, &dialog, libraryName](int row, int column) {
+        if (column != 2) return;
+        QTableWidgetItem* item = table->item(row, 2);
+        const QColor color = QColorDialog::getColor(
+            QColor(item->text()), &dialog, QStringLiteral("%1颜色").arg(libraryName));
+        if (!color.isValid()) return;
+        item->setText(color.name().toUpper());
+        item->setBackground(color);
+        item->setForeground(color.lightnessF() > .55 ? Qt::black : Qt::white);
+    });
+    connect(addButton, &QPushButton::clicked, &dialog,
+            [this, &dialog, appendRow, resistLibrary] {
+        bool accepted = false;
+        const QString name = QInputDialog::getText(
+            &dialog, resistLibrary ? QStringLiteral("添加光刻胶") : QStringLiteral("添加材料"),
+            QStringLiteral("名称："), QLineEdit::Normal, {}, &accepted).trimmed();
+        if (!accepted || name.isEmpty()) return;
+        const QColor color = QColorDialog::getColor(
+            QColor(resistLibrary ? QStringLiteral("#E0A13B") : QStringLiteral("#8B7CF6")),
+            &dialog, QStringLiteral("选择颜色"));
+        if (!color.isValid()) return;
+        appendRow(m_nextMaterialId++, name, color);
+    });
+    connect(removeButton, &QPushButton::clicked, &dialog, [table, &dialog, libraryName] {
+        const int row = table->currentRow();
+        if (row < 0) return;
+        if (table->rowCount() <= 1) {
+            QMessageBox::warning(&dialog, libraryName,
+                                 QStringLiteral("至少需要保留一项。"));
+            return;
+        }
+        table->removeRow(row);
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog,
+            [this, table, source, resistLibrary, &dialog, libraryName] {
+        QVector<MaterialDefinition> definitions;
+        for (int row = 0; row < table->rowCount(); ++row) {
+            const int id = table->item(row, 0)->text().toInt();
+            const QString name = table->item(row, 1)->text().trimmed();
+            const QColor color(table->item(row, 2)->text());
+            if (id <= 0 || name.isEmpty() || !color.isValid()) {
+                QMessageBox::warning(&dialog, libraryName,
+                    QStringLiteral("第 %1 行的名称或颜色无效。").arg(row + 1));
+                return;
+            }
+            definitions.push_back({id, name, color});
+        }
+        source->setRowCount(0);
+        for (const MaterialDefinition& definition : definitions)
+            addMaterialRow(definition, resistLibrary);
+        refreshMaterialCombos();
+        dialog.accept();
+        statusBar()->showMessage(QStringLiteral("%1配置已更新").arg(libraryName), 3000);
+    });
+    dialog.exec();
+}
+
+void MainWindow::populateDefaultMaterials()
+{
+    for (const MaterialDefinition& material : m_simulator.materials())
+        addMaterialRow(material, material.id == 3);
+}
+
+void MainWindow::addMaterialRow(const MaterialDefinition& material, bool resistLibrary)
+{
+    QTableWidget* table = resistLibrary ? m_resistTable : m_materialTable;
+    const int row = table->rowCount();
+    table->insertRow(row);
+    auto* id = new QTableWidgetItem(QString::number(material.id));
+    id->setFlags(id->flags() & ~Qt::ItemIsEditable);
+    table->setItem(row, 0, id);
+    table->setItem(row, 1, new QTableWidgetItem(material.name));
+    auto* color = new QTableWidgetItem(material.color.name().toUpper());
+    color->setBackground(material.color);
+    color->setForeground(material.color.lightnessF() > .55 ? Qt::black : Qt::white);
+    color->setTextAlignment(Qt::AlignCenter);
+    table->setItem(row, 2, color);
+}
+
+QVector<MaterialDefinition> MainWindow::readMaterials(QString* error) const
+{
+    QVector<MaterialDefinition> materials;
+    QSet<int> ids;
+    const auto readTable = [&materials, &ids, error](QTableWidget* table,
+                                                     const QString& libraryName) {
+        if (table->rowCount() == 0) {
+            if (error) *error = QStringLiteral("%1至少需要一项。").arg(libraryName);
+            return false;
+        }
+        for (int row = 0; row < table->rowCount(); ++row) {
+            const int id = table->item(row, 0)->text().toInt();
+            const QString name = table->item(row, 1)->text().trimmed();
+            const QColor color(table->item(row, 2)->text());
+            if (id <= 0 || ids.contains(id) || name.isEmpty() || !color.isValid()) {
+                if (error) *error = QStringLiteral("%1第 %2 行无效或 ID 重复。")
+                    .arg(libraryName).arg(row + 1);
+                return false;
+            }
+            ids.insert(id);
+            materials.push_back({id, name, color});
+        }
+        return true;
+    };
+    if (!readTable(m_materialTable, QStringLiteral("材料库"))) return {};
+    if (!readTable(m_resistTable, QStringLiteral("光刻胶库"))) return {};
+    return materials;
+}
+
+void MainWindow::refreshMaterialCombos()
+{
+    const auto refreshCombo = [](QComboBox* combo, QTableWidget* table, int preferredId) {
+        const int oldId = combo->count() ? combo->currentData().toInt() : 0;
+        combo->clear();
+        for (int row = 0; row < table->rowCount(); ++row) {
+            combo->addItem(table->item(row, 1)->text(),
+                           table->item(row, 0)->text().toInt());
+        }
+        int index = combo->findData(oldId);
+        if (index < 0) index = combo->findData(preferredId);
+        combo->setCurrentIndex(index >= 0 ? index : 0);
+    };
+    refreshCombo(m_baseMaterial, m_materialTable, 1);
+    refreshCombo(m_depositMaterial, m_materialTable, 2);
+    refreshCombo(m_etchTarget, m_materialTable, 2);
+    refreshCombo(m_coatMaterial, m_resistTable, 3);
+    refreshCombo(m_exposureResist, m_resistTable, 3);
+    refreshCombo(m_etchResist, m_resistTable, 3);
+}
+
+QString MainWindow::stepName(WorkflowStepType type) const
+{
+    switch (type) {
+    case WorkflowStepType::Substrate: return QStringLiteral("设置基底材料");
+    case WorkflowStepType::Deposition:
+        return m_processNames.value(static_cast<int>(type), QStringLiteral("材料沉积"));
+    case WorkflowStepType::Coat:
+        return m_processNames.value(static_cast<int>(type), QStringLiteral("涂光刻胶"));
+    case WorkflowStepType::Exposure:
+        return m_processNames.value(static_cast<int>(type), QStringLiteral("曝光（光源与掩膜）"));
+    case WorkflowStepType::Etch:
+        return m_processNames.value(static_cast<int>(type), QStringLiteral("刻蚀"));
+    case WorkflowStepType::Planarization:
+        return m_processNames.value(static_cast<int>(type), QStringLiteral("平坦化"));
+    }
+    return {};
+}
+
+QVariantMap MainWindow::defaultParameters(WorkflowStepType type) const
+{
+    QVariantMap parameters;
+    if (type == WorkflowStepType::Substrate) {
+        parameters["material"] = 1;
+        parameters["thickness"] = 300;
+    } else if (type == WorkflowStepType::Deposition) {
+        parameters["material"] = 2;
+        parameters["thickness"] = 150;
+        parameters["strip"] = true;
+    } else if (type == WorkflowStepType::Coat) {
+        parameters["material"] = 3;
+        parameters["thickness"] = 200;
+    } else if (type == WorkflowStepType::Exposure) {
+        parameters["resist"] = 3;
+        parameters["source"] = "KrF";
+        parameters["wavelength"] = 248.0;
+        parameters["dose"] = 25.0;
+        parameters["sidewallAngle"] = 85.0;
+        parameters["edgeRoughness"] = 25.0;
+        parameters["pattern"] = 0;
+        parameters["pitch"] = 400;
+        parameters["opening"] = 200;
+    } else if (type == WorkflowStepType::Etch) {
+        parameters["target"] = 2;
+        parameters["resist"] = 3;
+        parameters["depth"] = 150;
+        parameters["sidewallAngle"] = 82.0;
+        parameters["depthNonuniformity"] = 8.0;
+        parameters["sidewallRoughness"] = 25.0;
+    } else if (type == WorkflowStepType::Planarization) {
+        parameters["overPolish"] = 0;
+    }
+    return parameters;
+}
 void MainWindow::addWorkflowStep(WorkflowStepType type)
 {
     m_workflow->addNode(type, stepName(type), defaultParameters(type));
@@ -746,9 +1430,90 @@ void MainWindow::removeWorkflowStep()
 }
 
 int MainWindow::selectedMaterialId(const QComboBox* c)const{return c->currentData().toInt();}int MainWindow::voxelsFromNm(const QSpinBox* s)const{return std::max(1,qRound(s->value()/ProcessSimulator::VoxelSizeNm));}
-void MainWindow::loadSelectedNode(){auto* item=m_workflow->selectedNode();if(!item)return;m_loadingNode=true;auto t=item->stepType();QVariantMap p=item->parameters();m_nodeEditors->setCurrentIndex(static_cast<int>(t));auto setMat=[](QComboBox* c,int id){int i=c->findData(id);if(i>=0)c->setCurrentIndex(i);};if(t==WorkflowStepType::Substrate){setMat(m_baseMaterial,p["material"].toInt());m_baseThickness->setValue(p["thickness"].toInt());}else if(t==WorkflowStepType::Deposition){setMat(m_depositMaterial,p["material"].toInt());m_depositThickness->setValue(p["thickness"].toInt());m_depositStrip->setChecked(p["strip"].toBool());}else if(t==WorkflowStepType::Coat){setMat(m_coatMaterial,p["material"].toInt());m_coatThickness->setValue(p["thickness"].toInt());}else if(t==WorkflowStepType::Exposure){setMat(m_exposureResist,p["resist"].toInt());m_source->setCurrentText(p["source"].toString());m_wavelength->setValue(p["wavelength"].toDouble());m_dose->setValue(p["dose"].toDouble());m_maskPattern->setCurrentIndex(m_maskPattern->findData(p["pattern"]));m_pitch->setValue(p["pitch"].toInt());m_opening->setValue(p["opening"].toInt());}else{setMat(m_etchTarget,p["target"].toInt());setMat(m_etchResist,p["resist"].toInt());m_etchDepth->setValue(p["depth"].toInt());}m_loadingNode=false;}
+void MainWindow::loadSelectedNode()
+{
+    auto* item = m_workflow->selectedNode();
+    if (!item) return;
+    m_loadingNode = true;
+    const auto type = item->stepType();
+    const QVariantMap parameters = item->parameters();
+    m_nodeEditors->setCurrentIndex(static_cast<int>(type));
+    auto setMaterial = [](QComboBox* combo, int id) {
+        const int index = combo->findData(id);
+        if (index >= 0) combo->setCurrentIndex(index);
+    };
+    if (type == WorkflowStepType::Substrate) {
+        setMaterial(m_baseMaterial, parameters["material"].toInt());
+        m_baseThickness->setValue(parameters["thickness"].toInt());
+    } else if (type == WorkflowStepType::Deposition) {
+        setMaterial(m_depositMaterial, parameters["material"].toInt());
+        m_depositThickness->setValue(parameters["thickness"].toInt());
+        m_depositStrip->setChecked(parameters["strip"].toBool());
+    } else if (type == WorkflowStepType::Coat) {
+        setMaterial(m_coatMaterial, parameters["material"].toInt());
+        m_coatThickness->setValue(parameters["thickness"].toInt());
+    } else if (type == WorkflowStepType::Exposure) {
+        setMaterial(m_exposureResist, parameters["resist"].toInt());
+        m_source->setCurrentText(parameters["source"].toString());
+        m_wavelength->setValue(parameters["wavelength"].toDouble());
+        m_dose->setValue(parameters["dose"].toDouble());
+        m_resistSidewallAngle->setValue(parameters.value("sidewallAngle", 85.0).toDouble());
+        m_resistEdgeRoughness->setValue(parameters.value("edgeRoughness", 25.0).toDouble());
+        m_maskPattern->setCurrentIndex(m_maskPattern->findData(parameters["pattern"]));
+        m_pitch->setValue(parameters["pitch"].toInt());
+        m_opening->setValue(parameters["opening"].toInt());
+    } else if (type == WorkflowStepType::Etch) {
+        setMaterial(m_etchTarget, parameters["target"].toInt());
+        setMaterial(m_etchResist, parameters["resist"].toInt());
+        m_etchDepth->setValue(parameters["depth"].toInt());
+        m_etchSidewallAngle->setValue(parameters.value("sidewallAngle", 82.0).toDouble());
+        m_etchDepthNonuniformity->setValue(parameters.value("depthNonuniformity", 8.0).toDouble());
+        m_etchSidewallRoughness->setValue(parameters.value("sidewallRoughness", 25.0).toDouble());
+    } else if (type == WorkflowStepType::Planarization) {
+        m_planarizationOverPolish->setValue(parameters["overPolish"].toInt());
+    }
+    m_loadingNode = false;
+}
 
-void MainWindow::saveSelectedNode(){if(m_loadingNode)return;auto* item=m_workflow->selectedNode();if(!item)return;auto t=item->stepType();QVariantMap p;if(t==WorkflowStepType::Substrate){p["material"]=selectedMaterialId(m_baseMaterial);p["thickness"]=m_baseThickness->value();}else if(t==WorkflowStepType::Deposition){p["material"]=selectedMaterialId(m_depositMaterial);p["thickness"]=m_depositThickness->value();p["strip"]=m_depositStrip->isChecked();}else if(t==WorkflowStepType::Coat){p["material"]=selectedMaterialId(m_coatMaterial);p["thickness"]=m_coatThickness->value();}else if(t==WorkflowStepType::Exposure){p["resist"]=selectedMaterialId(m_exposureResist);p["source"]=m_source->currentText();p["wavelength"]=m_wavelength->value();p["dose"]=m_dose->value();p["pattern"]=m_maskPattern->currentData();p["pitch"]=m_pitch->value();p["opening"]=m_opening->value();}else{p["target"]=selectedMaterialId(m_etchTarget);p["resist"]=selectedMaterialId(m_etchResist);p["depth"]=m_etchDepth->value();}item->setParameters(p);}
+void MainWindow::saveSelectedNode()
+{
+    if (m_loadingNode) return;
+    auto* item = m_workflow->selectedNode();
+    if (!item) return;
+    const auto type = item->stepType();
+    QVariantMap parameters;
+    if (type == WorkflowStepType::Substrate) {
+        parameters["material"] = selectedMaterialId(m_baseMaterial);
+        parameters["thickness"] = m_baseThickness->value();
+    } else if (type == WorkflowStepType::Deposition) {
+        parameters["material"] = selectedMaterialId(m_depositMaterial);
+        parameters["thickness"] = m_depositThickness->value();
+        parameters["strip"] = m_depositStrip->isChecked();
+    } else if (type == WorkflowStepType::Coat) {
+        parameters["material"] = selectedMaterialId(m_coatMaterial);
+        parameters["thickness"] = m_coatThickness->value();
+    } else if (type == WorkflowStepType::Exposure) {
+        parameters["resist"] = selectedMaterialId(m_exposureResist);
+        parameters["source"] = m_source->currentText();
+        parameters["wavelength"] = m_wavelength->value();
+        parameters["dose"] = m_dose->value();
+        parameters["sidewallAngle"] = m_resistSidewallAngle->value();
+        parameters["edgeRoughness"] = m_resistEdgeRoughness->value();
+        parameters["pattern"] = m_maskPattern->currentData();
+        parameters["pitch"] = m_pitch->value();
+        parameters["opening"] = m_opening->value();
+    } else if (type == WorkflowStepType::Etch) {
+        parameters["target"] = selectedMaterialId(m_etchTarget);
+        parameters["resist"] = selectedMaterialId(m_etchResist);
+        parameters["depth"] = m_etchDepth->value();
+        parameters["sidewallAngle"] = m_etchSidewallAngle->value();
+        parameters["depthNonuniformity"] = m_etchDepthNonuniformity->value();
+        parameters["sidewallRoughness"] = m_etchSidewallRoughness->value();
+    } else if (type == WorkflowStepType::Planarization) {
+        parameters["overPolish"] = m_planarizationOverPolish->value();
+    }
+    item->setParameters(parameters);
+}
 
 void MainWindow::openNodeProperties(WorkflowNodeItem* node)
 {
@@ -760,7 +1525,7 @@ void MainWindow::openNodeProperties(WorkflowNodeItem* node)
     QDialog dialog(this);
     dialog.setWindowTitle(QStringLiteral("%1 · 节点属性").arg(node->title()));
     dialog.setModal(true);
-    dialog.resize(560, 470);
+    dialog.resize(580, 620);
     auto* layout = new QVBoxLayout(&dialog);
     m_nodeEditors->setParent(&dialog);
     m_nodeEditors->show();
@@ -773,7 +1538,7 @@ void MainWindow::openNodeProperties(WorkflowNodeItem* node)
     if (dialog.exec() == QDialog::Accepted) saveSelectedNode();
 
     layout->removeWidget(m_nodeEditors);
-    m_nodeEditors->setParent(m_pages->widget(0));
+    m_nodeEditors->setParent(m_pages->widget(WorkflowPageIndex));
     m_nodeEditors->hide();
     m_workflow->viewport()->update();
 }
@@ -842,11 +1607,20 @@ void MainWindow::simulateWorkflow()
                  voxelsFromNmValue(parameters["pitch"].toInt()),
                  voxelsFromNmValue(parameters["opening"].toInt()),
                  parameters["source"].toString(), parameters["wavelength"].toDouble(),
-                 parameters["dose"].toDouble()}, &error);
+                 parameters["dose"].toDouble(),
+                 parameters.value("sidewallAngle", 85.0).toDouble(),
+                 parameters.value("edgeRoughness", 25.0).toDouble()}, &error);
         } else if (type == WorkflowStepType::Etch) {
             succeeded = worker.applyEtch(
                 {parameters["target"].toInt(), parameters["resist"].toInt(),
-                 voxelsFromNmValue(parameters["depth"].toInt()), 1}, &error);
+                 voxelsFromNmValue(parameters["depth"].toInt()), 1,
+                 parameters.value("sidewallAngle", 82.0).toDouble(),
+                 parameters.value("depthNonuniformity", 8.0).toDouble(),
+                 parameters.value("sidewallRoughness", 25.0).toDouble()}, &error);
+        } else if (type == WorkflowStepType::Planarization) {
+            const int overPolishVoxels = qRound(
+                parameters["overPolish"].toInt() / ProcessSimulator::VoxelSizeNm);
+            succeeded = worker.applyPlanarization({overPolishVoxels}, &error);
         }
         if (!succeeded) {
             showError(QStringLiteral("步骤 %1“%2”失败：\n%3")
@@ -858,7 +1632,7 @@ void MainWindow::simulateWorkflow()
     }
     m_simulator.replaceSnapshots(std::move(resultSnapshots));
     refreshSnapshots();
-    m_pages->setCurrentIndex(1);
+    m_pages->setCurrentIndex(ResultsPageIndex);
 }
 
 void MainWindow::refreshSnapshots(){m_timeline->blockSignals(true);m_timeline->clear();for(int i=0;i<m_simulator.snapshots().size();++i)m_timeline->addItem(QStringLiteral("%1  %2").arg(i+1,2,10,QChar('0')).arg(i<m_lastRunLabels.size()?m_lastRunLabels[i]:m_simulator.snapshots()[i].title));m_timeline->setCurrentRow(m_timeline->count()-1);m_timeline->blockSignals(false);showSnapshot(m_timeline->count()-1);}

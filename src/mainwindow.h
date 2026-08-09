@@ -3,17 +3,22 @@
 #include "processmodel.h"
 
 #include <QMainWindow>
+#include <QMap>
+#include <QSet>
 
 class QCheckBox;
+class QAction;
 class QComboBox;
 class QDoubleSpinBox;
 class QHBoxLayout;
 class QLabel;
 class QListWidget;
+class QPushButton;
 class QSpinBox;
 class QStackedWidget;
 class QTableWidget;
 class QTextBrowser;
+class ProcessPaletteList;
 class ProcessView3D;
 class WorkflowCanvas;
 class WorkflowNodeItem;
@@ -27,18 +32,25 @@ public:
 private:
     void buildUi();
     void buildMenus();
+    QWidget* buildWelcomePage();
     QWidget* buildWorkflowPage();
     QWidget* buildResultsPage();
     QWidget* buildNodeEditor();
+    void initializeProcessLibrary();
+    void refreshProcessPalette();
+    void configureMaterialLibrary(bool resistLibrary);
+    void configureProcessLibrary();
     void populateDefaultMaterials();
-    void addMaterialRow(const MaterialDefinition& material);
+    void addMaterialRow(const MaterialDefinition& material, bool resistLibrary = false);
     QVector<MaterialDefinition> readMaterials(QString* error) const;
     void refreshMaterialCombos();
-    void chooseMaterialColor(int row);
-    void addMaterial();
-    void removeMaterial();
+    void newProject();
+    void initializeNewProject(const QString& projectPath);
     void openProject();
     void saveProject();
+    void openProjectPath(const QString& filePath);
+    void addRecentProject(const QString& filePath);
+    void updateRecentProjects();
     bool loadProjectFile(const QString& filePath, QString* error);
     bool saveProjectFile(const QString& filePath, QString* error) const;
 
@@ -61,13 +73,21 @@ private:
     ProcessSimulator m_simulator;
     int m_nextMaterialId = 5;
     bool m_loadingNode = false;
+    bool m_hasProject = false;
     QStringList m_lastRunLabels;
     QString m_projectPath;
 
     QStackedWidget* m_pages = nullptr;
+    QListWidget* m_recentProjects = nullptr;
+    QPushButton* m_openRecentButton = nullptr;
+    QAction* m_saveProjectAction = nullptr;
     QTableWidget* m_materialTable = nullptr;
+    QTableWidget* m_resistTable = nullptr;
+    ProcessPaletteList* m_processPalette = nullptr;
     WorkflowCanvas* m_workflow = nullptr;
     QStackedWidget* m_nodeEditors = nullptr;
+    QMap<int, QString> m_processNames;
+    QSet<int> m_enabledProcessTypes;
 
     QComboBox* m_baseMaterial = nullptr;
     QSpinBox* m_baseThickness = nullptr;
@@ -80,12 +100,18 @@ private:
     QComboBox* m_source = nullptr;
     QDoubleSpinBox* m_wavelength = nullptr;
     QDoubleSpinBox* m_dose = nullptr;
+    QDoubleSpinBox* m_resistSidewallAngle = nullptr;
+    QDoubleSpinBox* m_resistEdgeRoughness = nullptr;
     QComboBox* m_maskPattern = nullptr;
     QSpinBox* m_pitch = nullptr;
     QSpinBox* m_opening = nullptr;
     QComboBox* m_etchTarget = nullptr;
     QComboBox* m_etchResist = nullptr;
     QSpinBox* m_etchDepth = nullptr;
+    QDoubleSpinBox* m_etchSidewallAngle = nullptr;
+    QDoubleSpinBox* m_etchDepthNonuniformity = nullptr;
+    QDoubleSpinBox* m_etchSidewallRoughness = nullptr;
+    QSpinBox* m_planarizationOverPolish = nullptr;
 
     ProcessView3D* m_view = nullptr;
     QLabel* m_snapshotTitle = nullptr;

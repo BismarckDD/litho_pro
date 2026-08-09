@@ -4,10 +4,11 @@
 #include <QGraphicsView>
 #include <QListWidget>
 #include <QVariantMap>
+#include <QVector>
 
 #include <functional>
 
-enum class WorkflowStepType { Substrate, Deposition, Coat, Exposure, Etch };
+enum class WorkflowStepType { Substrate, Deposition, Coat, Exposure, Etch, Planarization };
 enum class CanvasInteractionMode { Pan, Select };
 
 class WorkflowNodeItem final : public QGraphicsRectItem {
@@ -38,6 +39,7 @@ class ProcessPaletteList final : public QListWidget {
 public:
     explicit ProcessPaletteList(QWidget* parent = nullptr);
     std::function<void(WorkflowStepType, const QPoint&)> processReleased;
+    std::function<QString(WorkflowStepType)> processTitle;
 
 protected:
     void mousePressEvent(QMouseEvent* event) override;
@@ -62,6 +64,7 @@ public:
         WorkflowNodeItem* target = nullptr;
         QString name;
         bool enabled = true;
+        QVector<QPointF> manualPoints;
     };
 
     explicit WorkflowCanvas(QWidget* parent = nullptr);
@@ -83,7 +86,8 @@ public:
     void setInteractionMode(CanvasInteractionMode mode);
     CanvasInteractionMode interactionMode() const { return m_interactionMode; }
     bool connectNodes(WorkflowNodeItem* source, WorkflowNodeItem* target,
-                      QString* error = nullptr, const QString& name = {});
+                      QString* error = nullptr, const QString& name = {},
+                      const QVector<QPointF>& manualPoints = {});
     void disconnectIncoming(WorkflowNodeItem* target);
     WorkflowNodeItem* parentOf(WorkflowNodeItem* node) const;
     QList<WorkflowNodeItem*> topologicalOrder(QString* error = nullptr) const;
@@ -100,6 +104,7 @@ protected:
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void leaveEvent(QEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void drawBackground(QPainter* painter, const QRectF& rect) override;
@@ -109,7 +114,14 @@ private:
     WorkflowNodeItem* nodeAt(const QPoint& viewportPosition) const;
     WorkflowNodeItem* nodeAtPort(const QPointF& scenePoint, bool inputPort) const;
     void drawConnection(QPainter* painter, const QPointF& from, const QPointF& to,
-                        bool preview = false, bool selected = false) const;
+                        bool preview = false, bool selected = false,
+                        bool targetIsInputPort = true,
+                        const QVector<QPointF>* routeOverride = nullptr) const;
+    QVector<QPointF> connectionRoute(const QPointF& from, const QPointF& to,
+                                     bool targetIsInputPort) const;
+    QVector<QPointF> routeForConnection(const Connection& connection) const;
+    bool connectionHandleAt(const QPointF& scenePoint, int* segmentIndex) const;
+    void updatePortHover(const QPointF& scenePoint);
     bool wouldCreateCycle(WorkflowNodeItem* source, WorkflowNodeItem* target) const;
     int connectionAt(const QPointF& scenePoint) const;
     void applyZoom(double factor);
@@ -120,8 +132,15 @@ private:
     QGraphicsScene* m_scene = nullptr;
     QList<Connection> m_connections;
     WorkflowNodeItem* m_connectionSource = nullptr;
+    WorkflowNodeItem* m_hoverTarget = nullptr;
+    WorkflowNodeItem* m_hoverOutputPort = nullptr;
+    WorkflowNodeItem* m_hoverInputPort = nullptr;
     QPointF m_connectionCursor;
     int m_selectedConnection = -1;
+    int m_hoverConnectionSegment = -1;
+    int m_draggedConnection = -1;
+    int m_draggedSegment = -1;
+    QVector<QPointF> m_dragRoute;
     double m_zoomFactor = 1.0;
     CanvasInteractionMode m_interactionMode = CanvasInteractionMode::Select;
 };

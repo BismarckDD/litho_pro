@@ -6,6 +6,11 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+
+if(WIN32)
+    enable_language(RC)
+endif()
 
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets)
 
@@ -24,6 +29,7 @@ add_executable(lithopro WIN32
     src/processview3d.h
     src/workflowcanvas.cpp
     src/workflowcanvas.h
+    resources.qrc
 )
 target_link_libraries(lithopro PRIVATE
     lithocore
@@ -33,6 +39,7 @@ target_link_libraries(lithopro PRIVATE
 )
 
 if(WIN32)
+    target_sources(lithopro PRIVATE windows.rc)
     set_target_properties(lithopro PROPERTIES OUTPUT_NAME "LithoPro")
 
     get_target_property(QT_QMAKE_EXECUTABLE Qt6::qmake IMPORTED_LOCATION)

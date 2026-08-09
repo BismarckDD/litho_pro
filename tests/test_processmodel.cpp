@@ -2,6 +2,8 @@
 
 #include <QtTest>
 
+#include <algorithm>
+
 class ProcessModelTest final : public QObject {
     Q_OBJECT
 
@@ -10,6 +12,9 @@ private slots:
     void runsCompleteLoopAndKeepsSnapshotsImmutable();
     void supportsRepeatedWorkflowCycles();
     void rejectsInvalidLithographyParameters();
+    void planarizationFlattensTheUpperSurface();
+    void lithographyCreatesTaperedResistSidewalls();
+    void etchCreatesTaperedMaterialSidewalls();
 };
 
 void ProcessModelTest::createsInitialMaterialStack()
@@ -82,6 +87,101 @@ void ProcessModelTest::supportsRepeatedWorkflowCycles()
     QCOMPARE(simulator.snapshots().size(), 9);
     QVERIFY(simulator.currentSnapshot().grid.countMaterial(4) > 0);
     QCOMPARE(simulator.snapshots().first().grid.countMaterial(2), 0);
+}
+
+void ProcessModelTest::planarizationFlattensTheUpperSurface()
+{
+    ProcessSimulator simulator(16, 12, 18);
+    QString error;
+    QVERIFY2(simulator.applyLithography(LithographyParameters{}, &error), qPrintable(error));
+    QVERIFY(simulator.currentSnapshot().grid.countMaterial(3) > 0);
+
+    const VoxelGrid& patterned = simulator.currentSnapshot().grid;
+    int minimumTop = patterned.height();
+    int maximumTop = -1;
+    for (int y = 0; y < patterned.depth(); ++y) {
+        for (int x = 0; x < patterned.width(); ++x) {
+            minimumTop = std::min(minimumTop, patterned.topOccupiedZ(x, y));
+            maximumTop = std::max(maximumTop, patterned.topOccupiedZ(x, y));
+        }
+    }
+    QVERIFY(maximumTop > minimumTop);
+
+    QVERIFY2(simulator.applyPlanarization({0}, &error), qPrintable(error));
+    const VoxelGrid& flattened = simulator.currentSnapshot().grid;
+    for (int y = 0; y < flattened.depth(); ++y) {
+        for (int x = 0; x < flattened.width(); ++x) {
+            QCOMPARE(flattened.topOccupiedZ(x, y), minimumTop);
+        }
+    }
+    QCOMPARE(flattened.countMaterial(3), 0);
+    QCOMPARE(simulator.snapshots().size(), 3);
+}
+
+void ProcessModelTest::lithographyCreatesTaperedResistSidewalls()
+{
+    ProcessSimulator simulator(24, 16, 24);
+    QString error;
+    QVERIFY2(simulator.reset({1, 2, 5, 0}, &error), qPrintable(error));
+    QVERIFY2(simulator.applyCoat({3, 6}, &error), qPrintable(error));
+
+    ExposureParameters exposure;
+    exposure.resistMaterialId = 3;
+    exposure.pattern = MaskPattern::LineSpace;
+    exposure.pitch = 8;
+    exposure.opening = 4;
+    exposure.sidewallAngleDegrees = 70.0;
+    exposure.edgeRoughnessNm = 0.0;
+    QVERIFY2(simulator.applyExposure(exposure, &error), qPrintable(error));
+
+    const VoxelGrid& grid = simulator.currentSnapshot().grid;
+    int bottomOpening = 0;
+    int topOpening = 0;
+    for (int y = 0; y < grid.depth(); ++y) {
+        for (int x = 0; x < grid.width(); ++x) {
+            if (grid.materialAt(x, y, 5) != 3) ++bottomOpening;
+            if (grid.materialAt(x, y, 10) != 3) ++topOpening;
+        }
+    }
+    QVERIFY(topOpening > bottomOpening);
+}
+
+void ProcessModelTest::etchCreatesTaperedMaterialSidewalls()
+{
+    ProcessSimulator simulator(24, 16, 24);
+    QString error;
+    QVERIFY2(simulator.reset({1, 2, 5, 4}, &error), qPrintable(error));
+
+    LithographyParameters lithography;
+    lithography.resistThickness = 4;
+    lithography.pattern = MaskPattern::LineSpace;
+    lithography.pitch = 8;
+    lithography.opening = 4;
+    lithography.sidewallAngleDegrees = 85.0;
+    lithography.edgeRoughnessNm = 0.0;
+    QVERIFY2(simulator.applyLithography(lithography, &error), qPrintable(error));
+
+    EtchParameters etch;
+    etch.targetMaterialId = 2;
+    etch.resistMaterialId = 3;
+    etch.depth = 4;
+    etch.resistLoss = 0;
+    etch.sidewallAngleDegrees = 70.0;
+    etch.depthNonuniformityPercent = 0.0;
+    etch.sidewallRoughnessNm = 0.0;
+    QVERIFY2(simulator.applyEtch(etch, &error), qPrintable(error));
+
+    const VoxelGrid& grid = simulator.currentSnapshot().grid;
+    int removedAtTop = 0;
+    int removedAtBottom = 0;
+    for (int y = 0; y < grid.depth(); ++y) {
+        for (int x = 0; x < grid.width(); ++x) {
+            if (grid.materialAt(x, y, 8) == 0) ++removedAtTop;
+            if (grid.materialAt(x, y, 5) == 0) ++removedAtBottom;
+        }
+    }
+    QVERIFY(removedAtTop > removedAtBottom);
+    QVERIFY(removedAtBottom > 0);
 }
 
 QTEST_APPLESS_MAIN(ProcessModelTest)

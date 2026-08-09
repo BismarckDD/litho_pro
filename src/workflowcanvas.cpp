@@ -22,6 +22,10 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <array>
+#include <functional>
+#include <limits>
+#include <queue>
 
 namespace {
 constexpr char MimeType[] = "application/x-lithopro-process-node";
@@ -34,6 +38,7 @@ QColor nodeColor(WorkflowStepType type)
     case WorkflowStepType::Coat: return QColor("#D4932D");
     case WorkflowStepType::Exposure: return QColor("#8B7CF6");
     case WorkflowStepType::Etch: return QColor("#D05D67");
+    case WorkflowStepType::Planarization: return QColor("#4DB6C8");
     }
     return QColor("#607D8B");
 }
@@ -46,11 +51,12 @@ QString paletteNodeTitle(WorkflowStepType type)
     case WorkflowStepType::Coat: return QStringLiteral("涂光刻胶");
     case WorkflowStepType::Exposure: return QStringLiteral("曝光（光源与掩膜）");
     case WorkflowStepType::Etch: return QStringLiteral("刻蚀");
+    case WorkflowStepType::Planarization: return QStringLiteral("平坦化");
     }
     return QStringLiteral("工艺节点");
 }
 
-QPixmap processDragPreview(WorkflowStepType type)
+QPixmap processDragPreview(WorkflowStepType type, const QString& title)
 {
     QPixmap preview(196, 112);
     preview.fill(Qt::transparent);
@@ -71,7 +77,7 @@ QPixmap processDragPreview(WorkflowStepType type)
     painter.setFont(titleFont);
     painter.drawText(QRectF(28, 21, 151, 45),
                      Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap,
-                     paletteNodeTitle(type));
+                     title.isEmpty() ? paletteNodeTitle(type) : title);
     painter.setPen(QColor("#8EA4BB"));
     QFont hintFont = painter.font();
     hintFont.setBold(false);
@@ -130,15 +136,22 @@ QString WorkflowNodeItem::basicProperties() const
             .arg(m_parameters.value("material").toInt())
             .arg(m_parameters.value("thickness").toInt());
     case WorkflowStepType::Exposure:
-        return QStringLiteral("%1  ·  %2 nm\n掩膜：开口 %3 / 节距 %4 nm")
+        return QStringLiteral("%1 · %2 nm · 胶侧壁 %3°\n开口 %4 / 节距 %5 · 粗糙 %6 nm")
             .arg(m_parameters.value("source").toString())
             .arg(m_parameters.value("wavelength").toDouble(), 0, 'g', 6)
+            .arg(m_parameters.value("sidewallAngle", 85.0).toDouble(), 0, 'f', 1)
             .arg(m_parameters.value("opening").toInt())
-            .arg(m_parameters.value("pitch").toInt());
+            .arg(m_parameters.value("pitch").toInt())
+            .arg(m_parameters.value("edgeRoughness", 25.0).toDouble(), 0, 'f', 0);
     case WorkflowStepType::Etch:
-        return QStringLiteral("目标 #%1\n刻蚀深度 %2 nm")
-            .arg(m_parameters.value("target").toInt())
-            .arg(m_parameters.value("depth").toInt());
+        return QStringLiteral("刻蚀 %1 nm · 侧壁 %2°\n非均匀 %3% · 粗糙 %4 nm")
+            .arg(m_parameters.value("depth").toInt())
+            .arg(m_parameters.value("sidewallAngle", 82.0).toDouble(), 0, 'f', 1)
+            .arg(m_parameters.value("depthNonuniformity", 8.0).toDouble(), 0, 'f', 1)
+            .arg(m_parameters.value("sidewallRoughness", 25.0).toDouble(), 0, 'f', 0);
+    case WorkflowStepType::Planarization:
+        return QStringLiteral("自动磨平顶面\n过抛深度 %1 nm")
+            .arg(m_parameters.value("overPolish").toInt());
     }
     return {};
 }
@@ -230,7 +243,8 @@ void ProcessPaletteList::beginProcessDrag(WorkflowStepType type, const QPoint& g
     m_dragType = type;
     m_draggingProcess = true;
 
-    const QPixmap preview = processDragPreview(type);
+    const QPixmap preview = processDragPreview(
+        type, processTitle ? processTitle(type) : paletteNodeTitle(type));
     auto* previewLabel = new QLabel;
     previewLabel->setAttribute(Qt::WA_TranslucentBackground);
     previewLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -278,6 +292,7 @@ WorkflowCanvas::WorkflowCanvas(QWidget* parent) : QGraphicsView(parent)
     m_scene->setSceneRect(0, 0, 2400, 760);
     setScene(m_scene);
     setAcceptDrops(true);
+    setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setRenderHint(QPainter::Antialiasing);
     setDragMode(QGraphicsView::RubberBandDrag);
@@ -342,6 +357,13 @@ WorkflowNodeItem* WorkflowCanvas::selectedNode() const
 void WorkflowCanvas::clearWorkflow()
 {
     m_connectionSource = nullptr;
+    m_hoverTarget = nullptr;
+    m_hoverOutputPort = nullptr;
+    m_hoverInputPort = nullptr;
+    m_hoverConnectionSegment = -1;
+    m_draggedConnection = -1;
+    m_draggedSegment = -1;
+    m_dragRoute.clear();
     m_selectedConnection = -1;
     m_connections.clear();
     m_scene->clear();
@@ -381,6 +403,7 @@ void WorkflowCanvas::deleteSelectedConnection()
     if (m_selectedConnection < 0 || m_selectedConnection >= m_connections.size()) return;
     m_connections.removeAt(m_selectedConnection);
     m_selectedConnection = -1;
+    m_hoverConnectionSegment = -1;
     viewport()->update();
 }
 
@@ -406,6 +429,13 @@ void WorkflowCanvas::setInteractionMode(CanvasInteractionMode mode)
 {
     m_interactionMode = mode;
     m_connectionSource = nullptr;
+    m_hoverTarget = nullptr;
+    m_hoverOutputPort = nullptr;
+    m_hoverInputPort = nullptr;
+    m_hoverConnectionSegment = -1;
+    m_draggedConnection = -1;
+    m_draggedSegment = -1;
+    m_dragRoute.clear();
     m_selectedConnection = -1;
     m_scene->clearSelection();
     if (mode == CanvasInteractionMode::Pan) {
@@ -442,7 +472,8 @@ void WorkflowCanvas::autoLayout()
 }
 
 bool WorkflowCanvas::connectNodes(WorkflowNodeItem* source, WorkflowNodeItem* target,
-                                  QString* error, const QString& name)
+                                  QString* error, const QString& name,
+                                  const QVector<QPointF>& manualPoints)
 {
     if (!source || !target || source == target) {
         if (error) *error = QStringLiteral("不能把节点连接到自身。");
@@ -460,7 +491,7 @@ bool WorkflowCanvas::connectNodes(WorkflowNodeItem* source, WorkflowNodeItem* ta
         if (error) *error = QStringLiteral("该连接会形成环路，工作流必须保持无环。");
         return false;
     }
-    m_connections.push_back({source, target, name, true});
+    m_connections.push_back({source, target, name, true, manualPoints});
     m_selectedConnection = m_connections.size() - 1;
     viewport()->update();
     return true;
@@ -591,6 +622,33 @@ WorkflowNodeItem* WorkflowCanvas::nodeAtPort(const QPointF& scenePoint, bool inp
     return nearest;
 }
 
+void WorkflowCanvas::updatePortHover(const QPointF& scenePoint)
+{
+    WorkflowNodeItem* output = nodeAtPort(scenePoint, false);
+    WorkflowNodeItem* input = nodeAtPort(scenePoint, true);
+    int handleSegment = -1;
+    const bool overHandle = connectionHandleAt(scenePoint, &handleSegment);
+    const bool changed = output != m_hoverOutputPort || input != m_hoverInputPort
+        || handleSegment != m_hoverConnectionSegment;
+    m_hoverOutputPort = output;
+    m_hoverInputPort = input;
+    m_hoverConnectionSegment = overHandle ? handleSegment : -1;
+
+    if (overHandle && m_selectedConnection >= 0) {
+        const QVector<QPointF> route = routeForConnection(m_connections[m_selectedConnection]);
+        const int segment = m_hoverConnectionSegment;
+        const bool horizontal = route.size() == 2
+            ? qAbs(route[0].y() - route[1].y()) <= qAbs(route[0].x() - route[1].x())
+            : qAbs(route[segment].y() - route[segment + 1].y()) < 0.1;
+        setCursor(horizontal ? Qt::SizeVerCursor : Qt::SizeHorCursor);
+    } else if (output || input) {
+        setCursor(Qt::CrossCursor);
+    } else {
+        unsetCursor();
+    }
+    if (changed) viewport()->update();
+}
+
 void WorkflowCanvas::mousePressEvent(QMouseEvent* event)
 {
     if (m_interactionMode == CanvasInteractionMode::Pan) {
@@ -600,9 +658,19 @@ void WorkflowCanvas::mousePressEvent(QMouseEvent* event)
     }
     WorkflowNodeItem* node = nodeAt(event->pos());
     const QPointF scenePoint = mapToScene(event->pos());
+    int handleSegment = -1;
+    if (event->button() == Qt::LeftButton && connectionHandleAt(scenePoint, &handleSegment)) {
+        m_draggedConnection = m_selectedConnection;
+        m_draggedSegment = handleSegment;
+        m_dragRoute = routeForConnection(m_connections[m_draggedConnection]);
+        m_scene->clearSelection();
+        event->accept();
+        return;
+    }
     WorkflowNodeItem* outputNode = nodeAtPort(scenePoint, false);
     if (event->button() == Qt::LeftButton && outputNode) {
         m_connectionSource = outputNode;
+        m_hoverTarget = nullptr;
         m_connectionCursor = scenePoint;
         setCursor(Qt::CrossCursor);
         event->accept();
@@ -689,6 +757,8 @@ void WorkflowCanvas::showConnectionContextMenu(int index, const QPoint& globalPo
     if (index < 0 || index >= m_connections.size()) return;
     QMenu menu(this);
     QAction* editAction = menu.addAction(QStringLiteral("设置连接属性…"));
+    QAction* resetRouteAction = menu.addAction(QStringLiteral("重置为自动走线"));
+    resetRouteAction->setEnabled(!m_connections[index].manualPoints.isEmpty());
     menu.addSeparator();
     QAction* upstreamAction = menu.addAction(QStringLiteral("选择上游节点"));
     QAction* downstreamAction = menu.addAction(QStringLiteral("选择下游节点"));
@@ -698,6 +768,9 @@ void WorkflowCanvas::showConnectionContextMenu(int index, const QPoint& globalPo
     QAction* chosen = menu.exec(globalPosition);
     if (chosen == editAction) {
         editConnection(index);
+    } else if (chosen == resetRouteAction) {
+        m_connections[index].manualPoints.clear();
+        viewport()->update();
     } else if (chosen == upstreamAction || chosen == downstreamAction) {
         WorkflowNodeItem* node = chosen == upstreamAction
             ? m_connections[index].source : m_connections[index].target;
@@ -737,17 +810,97 @@ void WorkflowCanvas::editConnection(int index)
 
 void WorkflowCanvas::mouseMoveEvent(QMouseEvent* event)
 {
-    if (m_connectionSource) {
-        m_connectionCursor = mapToScene(event->pos());
+    if (m_draggedConnection >= 0 && m_draggedConnection < m_connections.size()) {
+        const QPointF scenePoint = mapToScene(event->pos());
+        QVector<QPointF> route = m_dragRoute;
+        if (route.size() == 2) {
+            const QPointF from = route.first();
+            const QPointF to = route.last();
+            const bool horizontal = qAbs(from.y() - to.y()) <= qAbs(from.x() - to.x());
+            if (horizontal) {
+                const qreal firstX = from.x() + 30.0;
+                const qreal lastX = to.x() - 30.0;
+                route = {from, QPointF(firstX, from.y()), QPointF(firstX, scenePoint.y()),
+                         QPointF(lastX, scenePoint.y()), QPointF(lastX, to.y()), to};
+            } else {
+                route = {from, QPointF(from.x() + 30.0, from.y()),
+                         QPointF(scenePoint.x(), from.y()), QPointF(scenePoint.x(), to.y()),
+                         QPointF(to.x() - 30.0, to.y()), to};
+            }
+        } else if (m_draggedSegment >= 0 && m_draggedSegment + 1 < route.size()) {
+            QPointF& first = route[m_draggedSegment];
+            QPointF& second = route[m_draggedSegment + 1];
+            if (qAbs(first.x() - second.x()) < 0.1) {
+                first.setX(scenePoint.x());
+                second.setX(scenePoint.x());
+            } else {
+                first.setY(scenePoint.y());
+                second.setY(scenePoint.y());
+            }
+        }
+        Connection& connection = m_connections[m_draggedConnection];
+        bool routeIsClear = true;
+        for (int segment = 1; segment < route.size() && routeIsClear; ++segment) {
+            const QPointF a = route[segment - 1];
+            const QPointF b = route[segment];
+            for (WorkflowNodeItem* node : nodesInOrder()) {
+                if ((node == connection.source && segment == 1)
+                    || (node == connection.target && segment == route.size() - 1)) continue;
+                const QRectF obstacle = node->mapRectToScene(node->rect())
+                    .adjusted(-5, -5, 5, 5);
+                if (qAbs(a.y() - b.y()) < 0.1) {
+                    const qreal low = std::min(a.x(), b.x());
+                    const qreal high = std::max(a.x(), b.x());
+                    if (a.y() > obstacle.top() && a.y() < obstacle.bottom()
+                        && high > obstacle.left() && low < obstacle.right()) {
+                        routeIsClear = false;
+                        break;
+                    }
+                } else {
+                    const qreal low = std::min(a.y(), b.y());
+                    const qreal high = std::max(a.y(), b.y());
+                    if (a.x() > obstacle.left() && a.x() < obstacle.right()
+                        && high > obstacle.top() && low < obstacle.bottom()) {
+                        routeIsClear = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!routeIsClear) {
+            event->accept();
+            return;
+        }
+        connection.manualPoints.clear();
+        for (int i = 1; i + 1 < route.size(); ++i)
+            connection.manualPoints.push_back(route[i]);
         viewport()->update();
         event->accept();
         return;
     }
+    if (m_connectionSource) {
+        const QPointF scenePoint = mapToScene(event->pos());
+        m_hoverTarget = nodeAtPort(scenePoint, true);
+        m_connectionCursor = m_hoverTarget ? m_hoverTarget->inputPort() : scenePoint;
+        viewport()->update();
+        event->accept();
+        return;
+    }
+    updatePortHover(mapToScene(event->pos()));
     QGraphicsView::mouseMoveEvent(event);
 }
 
 void WorkflowCanvas::mouseReleaseEvent(QMouseEvent* event)
 {
+    if (m_draggedConnection >= 0) {
+        m_draggedConnection = -1;
+        m_draggedSegment = -1;
+        m_dragRoute.clear();
+        updatePortHover(mapToScene(event->pos()));
+        viewport()->update();
+        event->accept();
+        return;
+    }
     if (!m_connectionSource) {
         QGraphicsView::mouseReleaseEvent(event);
         return;
@@ -761,9 +914,22 @@ void WorkflowCanvas::mouseReleaseEvent(QMouseEvent* event)
     }
     if (!error.isEmpty()) QToolTip::showText(event->globalPosition().toPoint(), error, this);
     m_connectionSource = nullptr;
-    unsetCursor();
+    m_hoverTarget = nullptr;
+    updatePortHover(mapToScene(event->pos()));
     viewport()->update();
     event->accept();
+}
+
+void WorkflowCanvas::leaveEvent(QEvent* event)
+{
+    if (!m_connectionSource && m_draggedConnection < 0) {
+        m_hoverOutputPort = nullptr;
+        m_hoverInputPort = nullptr;
+        m_hoverConnectionSegment = -1;
+        unsetCursor();
+        viewport()->update();
+    }
+    QGraphicsView::leaveEvent(event);
 }
 
 void WorkflowCanvas::wheelEvent(QWheelEvent* event)
@@ -787,20 +953,262 @@ void WorkflowCanvas::keyPressEvent(QKeyEvent* event)
     QGraphicsView::keyPressEvent(event);
 }
 
+QVector<QPointF> WorkflowCanvas::connectionRoute(const QPointF& from, const QPointF& to,
+                                                 bool targetIsInputPort) const
+{
+    constexpr qreal stubLength = 30.0;
+    constexpr qreal clearance = 12.0;
+    constexpr qreal epsilon = 0.05;
+    const QPointF start = from + QPointF(stubLength, 0);
+    const QPointF end = targetIsInputPort ? to - QPointF(stubLength, 0) : to;
+
+    QVector<QRectF> obstacles;
+    for (WorkflowNodeItem* node : nodesInOrder()) {
+        const bool endpointNode = QLineF(node->outputPort(), from).length() < 0.5
+            || (targetIsInputPort && QLineF(node->inputPort(), to).length() < 0.5);
+        if (to.x() > from.x() && endpointNode) continue;
+        obstacles.push_back(node->mapRectToScene(node->rect())
+                                .adjusted(-clearance, -clearance, clearance, clearance));
+    }
+
+    auto pointBlocked = [&](const QPointF& point) {
+        for (const QRectF& obstacle : obstacles) {
+            if (point.x() > obstacle.left() + epsilon
+                && point.x() < obstacle.right() - epsilon
+                && point.y() > obstacle.top() + epsilon
+                && point.y() < obstacle.bottom() - epsilon) return true;
+        }
+        return false;
+    };
+    auto segmentClear = [&](const QPointF& a, const QPointF& b) {
+        for (const QRectF& obstacle : obstacles) {
+            if (qAbs(a.y() - b.y()) < epsilon) {
+                const qreal low = std::min(a.x(), b.x());
+                const qreal high = std::max(a.x(), b.x());
+                if (a.y() > obstacle.top() + epsilon
+                    && a.y() < obstacle.bottom() - epsilon
+                    && high > obstacle.left() + epsilon
+                    && low < obstacle.right() - epsilon) return false;
+            } else if (qAbs(a.x() - b.x()) < epsilon) {
+                const qreal low = std::min(a.y(), b.y());
+                const qreal high = std::max(a.y(), b.y());
+                if (a.x() > obstacle.left() + epsilon
+                    && a.x() < obstacle.right() - epsilon
+                    && high > obstacle.top() + epsilon
+                    && low < obstacle.bottom() - epsilon) return false;
+            }
+        }
+        return true;
+    };
+
+    QVector<qreal> xCoordinates{start.x(), end.x()};
+    QVector<qreal> yCoordinates{start.y(), end.y()};
+    qreal minX = std::min(start.x(), end.x());
+    qreal maxX = std::max(start.x(), end.x());
+    qreal minY = std::min(start.y(), end.y());
+    qreal maxY = std::max(start.y(), end.y());
+    for (const QRectF& obstacle : obstacles) {
+        xCoordinates << obstacle.left() << obstacle.right();
+        yCoordinates << obstacle.top() << obstacle.bottom();
+        minX = std::min(minX, obstacle.left());
+        maxX = std::max(maxX, obstacle.right());
+        minY = std::min(minY, obstacle.top());
+        maxY = std::max(maxY, obstacle.bottom());
+    }
+    xCoordinates << minX - 36.0 << maxX + 36.0;
+    yCoordinates << minY - 36.0 << maxY + 36.0;
+    auto sortUnique = [](QVector<qreal>& values) {
+        std::sort(values.begin(), values.end());
+        values.erase(std::unique(values.begin(), values.end(), [](qreal a, qreal b) {
+            return qAbs(a - b) < 0.01;
+        }), values.end());
+    };
+    sortUnique(xCoordinates);
+    sortUnique(yCoordinates);
+
+    const int columnCount = xCoordinates.size();
+    const int rowCount = yCoordinates.size();
+    QVector<int> pointAtGrid(columnCount * rowCount, -1);
+    QVector<QPointF> points;
+    QVector<QPoint> pointGridPosition;
+    for (int row = 0; row < rowCount; ++row) {
+        for (int column = 0; column < columnCount; ++column) {
+            const QPointF point(xCoordinates[column], yCoordinates[row]);
+            if (pointBlocked(point)) continue;
+            pointAtGrid[row * columnCount + column] = points.size();
+            points.push_back(point);
+            pointGridPosition.push_back(QPoint(column, row));
+        }
+    }
+    auto coordinateIndex = [](const QVector<qreal>& coordinates, qreal value) {
+        for (int i = 0; i < coordinates.size(); ++i)
+            if (qAbs(coordinates[i] - value) < 0.01) return i;
+        return -1;
+    };
+    const int startColumn = coordinateIndex(xCoordinates, start.x());
+    const int startRow = coordinateIndex(yCoordinates, start.y());
+    const int endColumn = coordinateIndex(xCoordinates, end.x());
+    const int endRow = coordinateIndex(yCoordinates, end.y());
+    const int startPoint = startColumn >= 0 && startRow >= 0
+        ? pointAtGrid[startRow * columnCount + startColumn] : -1;
+    const int endPoint = endColumn >= 0 && endRow >= 0
+        ? pointAtGrid[endRow * columnCount + endColumn] : -1;
+
+    QVector<QPointF> coreRoute;
+    if (startPoint >= 0 && endPoint >= 0) {
+        constexpr int Horizontal = 0;
+        constexpr int Vertical = 1;
+        constexpr int NoDirection = 2;
+        const int stateCount = points.size() * 3;
+        QVector<qreal> distance(stateCount, std::numeric_limits<qreal>::max());
+        QVector<int> previous(stateCount, -1);
+        using QueueEntry = std::pair<qreal, int>;
+        std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> queue;
+        const int startState = startPoint * 3 + NoDirection;
+        distance[startState] = 0;
+        queue.push({0, startState});
+        const std::array<QPoint, 4> offsets{
+            QPoint(-1, 0), QPoint(1, 0), QPoint(0, -1), QPoint(0, 1)};
+        while (!queue.empty()) {
+            const auto [cost, state] = queue.top();
+            queue.pop();
+            if (cost > distance[state] + epsilon) continue;
+            const int pointIndex = state / 3;
+            const int direction = state % 3;
+            const QPoint gridPosition = pointGridPosition[pointIndex];
+            for (const QPoint& offset : offsets) {
+                const QPoint nextGrid = gridPosition + offset;
+                if (nextGrid.x() < 0 || nextGrid.x() >= columnCount
+                    || nextGrid.y() < 0 || nextGrid.y() >= rowCount) continue;
+                const int nextPoint = pointAtGrid[nextGrid.y() * columnCount + nextGrid.x()];
+                if (nextPoint < 0 || !segmentClear(points[pointIndex], points[nextPoint])) continue;
+                const int nextDirection = offset.x() == 0 ? Vertical : Horizontal;
+                const qreal bendCost = direction != NoDirection && direction != nextDirection
+                    ? 34.0 : 0.0;
+                const qreal nextCost = cost + QLineF(points[pointIndex], points[nextPoint]).length()
+                    + bendCost;
+                const int nextState = nextPoint * 3 + nextDirection;
+                if (nextCost + epsilon >= distance[nextState]) continue;
+                distance[nextState] = nextCost;
+                previous[nextState] = state;
+                queue.push({nextCost, nextState});
+            }
+        }
+        int finalState = -1;
+        for (int direction = 0; direction < 3; ++direction) {
+            const int state = endPoint * 3 + direction;
+            if (finalState < 0 || distance[state] < distance[finalState]) finalState = state;
+        }
+        if (finalState >= 0 && distance[finalState] < std::numeric_limits<qreal>::max()) {
+            for (int state = finalState; state >= 0; state = previous[state])
+                coreRoute.prepend(points[state / 3]);
+        }
+    }
+
+    if (coreRoute.isEmpty()) {
+        const qreal topLane = minY - 36.0;
+        const qreal bottomLane = maxY + 36.0;
+        const qreal lane = qAbs(start.y() - topLane) + qAbs(end.y() - topLane)
+                <= qAbs(start.y() - bottomLane) + qAbs(end.y() - bottomLane)
+            ? topLane : bottomLane;
+        coreRoute = {start, QPointF(start.x(), lane), QPointF(end.x(), lane), end};
+    }
+
+    QVector<QPointF> route;
+    auto appendPoint = [&](const QPointF& point) {
+        if (route.isEmpty() || QLineF(route.last(), point).length() > epsilon)
+            route.push_back(point);
+    };
+    appendPoint(from);
+    appendPoint(start);
+    for (const QPointF& point : coreRoute) appendPoint(point);
+    appendPoint(end);
+    if (targetIsInputPort) appendPoint(to);
+
+    for (int i = 1; i + 1 < route.size();) {
+        const QPointF& previousPoint = route[i - 1];
+        const QPointF& point = route[i];
+        const QPointF& nextPoint = route[i + 1];
+        const bool vertical = qAbs(previousPoint.x() - point.x()) < epsilon
+            && qAbs(point.x() - nextPoint.x()) < epsilon;
+        const bool horizontal = qAbs(previousPoint.y() - point.y()) < epsilon
+            && qAbs(point.y() - nextPoint.y()) < epsilon;
+        if (vertical || horizontal) route.removeAt(i);
+        else ++i;
+    }
+    return route;
+}
+
+QVector<QPointF> WorkflowCanvas::routeForConnection(const Connection& connection) const
+{
+    const QPointF from = connection.source->outputPort();
+    const QPointF to = connection.target->inputPort();
+    if (connection.manualPoints.isEmpty()) return connectionRoute(from, to, true);
+
+    QVector<QPointF> route;
+    route.reserve(connection.manualPoints.size() + 2);
+    route.push_back(from);
+    for (const QPointF& point : connection.manualPoints) route.push_back(point);
+    route.push_back(to);
+    if (route.size() >= 4) {
+        route[1].setY(from.y());
+        route[route.size() - 2].setY(to.y());
+    }
+    for (int segment = 1; segment < route.size(); ++segment) {
+        const QPointF a = route[segment - 1];
+        const QPointF b = route[segment];
+        for (WorkflowNodeItem* node : nodesInOrder()) {
+            if ((node == connection.source && segment == 1)
+                || (node == connection.target && segment == route.size() - 1)) continue;
+            const QRectF obstacle = node->mapRectToScene(node->rect()).adjusted(-5, -5, 5, 5);
+            const bool blocked = qAbs(a.y() - b.y()) < 0.1
+                ? a.y() > obstacle.top() && a.y() < obstacle.bottom()
+                    && std::max(a.x(), b.x()) > obstacle.left()
+                    && std::min(a.x(), b.x()) < obstacle.right()
+                : a.x() > obstacle.left() && a.x() < obstacle.right()
+                    && std::max(a.y(), b.y()) > obstacle.top()
+                    && std::min(a.y(), b.y()) < obstacle.bottom();
+            if (blocked) return connectionRoute(from, to, true);
+        }
+    }
+    return route;
+}
+
+bool WorkflowCanvas::connectionHandleAt(const QPointF& scenePoint, int* segmentIndex) const
+{
+    if (m_selectedConnection < 0 || m_selectedConnection >= m_connections.size()) return false;
+    const QVector<QPointF> route = routeForConnection(m_connections[m_selectedConnection]);
+    const qreal tolerance = 11.0 / std::max(0.4, m_zoomFactor);
+    if (route.size() == 2) {
+        if (QLineF(scenePoint, (route[0] + route[1]) * 0.5).length() <= tolerance) {
+            if (segmentIndex) *segmentIndex = 0;
+            return true;
+        }
+        return false;
+    }
+    for (int segment = 1; segment + 1 < route.size() - 1; ++segment) {
+        const QPointF midpoint = (route[segment] + route[segment + 1]) * 0.5;
+        if (QLineF(scenePoint, midpoint).length() <= tolerance) {
+            if (segmentIndex) *segmentIndex = segment;
+            return true;
+        }
+    }
+    return false;
+}
+
 void WorkflowCanvas::drawConnection(QPainter* painter, const QPointF& from,
-                                    const QPointF& to, bool preview, bool selected) const
+                                    const QPointF& to, bool preview, bool selected,
+                                    bool targetIsInputPort,
+                                    const QVector<QPointF>* routeOverride) const
 {
     const QColor color = (preview || selected) ? QColor("#50E3C2") : QColor("#5D819E");
     painter->setPen(QPen(color, selected ? 3.6 : (preview ? 2.0 : 2.4),
                          preview ? Qt::DashLine : Qt::SolidLine));
     painter->setBrush(Qt::NoBrush);
-    const qreal forward = 28.0;
-    qreal middleX = (from.x() + to.x()) * 0.5;
-    if (to.x() <= from.x() + 2 * forward) middleX = from.x() + forward;
+    const QVector<QPointF> route = routeOverride
+        ? *routeOverride : connectionRoute(from, to, targetIsInputPort);
     QPainterPath path(from);
-    path.lineTo(middleX, from.y());
-    path.lineTo(middleX, to.y());
-    path.lineTo(to);
+    for (int i = 1; i < route.size(); ++i) path.lineTo(route[i]);
     painter->drawPath(path);
     if (!preview) {
         painter->setBrush(color);
@@ -816,16 +1224,10 @@ int WorkflowCanvas::connectionAt(const QPointF& scenePoint) const
     for (int i = m_connections.size() - 1; i >= 0; --i) {
         const QPointF from = m_connections[i].source->outputPort();
         const QPointF to = m_connections[i].target->inputPort();
-        const qreal forward = 28.0;
-        qreal middleX = (from.x() + to.x()) * 0.5;
-        if (to.x() <= from.x() + 2 * forward) middleX = from.x() + forward;
-        const QPointF firstCorner(middleX, from.y());
-        const QPointF secondCorner(middleX, to.y());
-        if (distanceToSegment(scenePoint, from, firstCorner) <= tolerance
-            || distanceToSegment(scenePoint, firstCorner, secondCorner) <= tolerance
-            || distanceToSegment(scenePoint, secondCorner, to) <= tolerance) {
-            return i;
-        }
+        const QVector<QPointF> route = routeForConnection(m_connections[i]);
+        for (int segment = 1; segment < route.size(); ++segment)
+            if (distanceToSegment(scenePoint, route[segment - 1], route[segment]) <= tolerance)
+                return i;
     }
     return -1;
 }
@@ -845,11 +1247,23 @@ void WorkflowCanvas::drawBackground(QPainter* painter, const QRectF& rect)
         const auto& connection = m_connections[i];
         const QPointF from = connection.source->outputPort();
         const QPointF to = connection.target->inputPort();
+        const QVector<QPointF> route = routeForConnection(connection);
         drawConnection(painter, from, to,
-                       false, i == m_selectedConnection);
+                       false, i == m_selectedConnection, true, &route);
         if (!connection.name.isEmpty()) {
-            qreal middleX = (from.x() + to.x()) * 0.5;
-            if (to.x() <= from.x() + 56.0) middleX = from.x() + 28.0;
+            qreal routeLength = 0;
+            for (int segment = 1; segment < route.size(); ++segment)
+                routeLength += QLineF(route[segment - 1], route[segment]).length();
+            qreal remaining = routeLength * 0.5;
+            QPointF labelCenter = (from + to) * 0.5;
+            for (int segment = 1; segment < route.size(); ++segment) {
+                const QLineF line(route[segment - 1], route[segment]);
+                if (remaining <= line.length()) {
+                    labelCenter = line.pointAt(line.length() > 0 ? remaining / line.length() : 0);
+                    break;
+                }
+                remaining -= line.length();
+            }
             painter->save();
             QFont labelFont = painter->font();
             labelFont.setPointSize(8);
@@ -859,7 +1273,7 @@ void WorkflowCanvas::drawBackground(QPainter* painter, const QRectF& rect)
             const QRectF textBounds = painter->fontMetrics().boundingRect(connection.name)
                 .adjusted(-5, -3, 5, 3);
             QRectF labelRect = textBounds;
-            labelRect.moveCenter(QPointF(middleX, (from.y() + to.y()) * 0.5));
+            labelRect.moveCenter(labelCenter);
             painter->drawRoundedRect(labelRect, 4, 4);
             painter->drawText(labelRect, Qt::AlignCenter, connection.name);
             painter->restore();
@@ -870,6 +1284,57 @@ void WorkflowCanvas::drawBackground(QPainter* painter, const QRectF& rect)
 void WorkflowCanvas::drawForeground(QPainter* painter, const QRectF& rect)
 {
     Q_UNUSED(rect)
-    if (m_connectionSource)
-        drawConnection(painter, m_connectionSource->outputPort(), m_connectionCursor, true);
+    if (m_connectionSource) {
+        drawConnection(painter, m_connectionSource->outputPort(), m_connectionCursor,
+                       true, false, m_hoverTarget != nullptr);
+    }
+
+    auto drawPortHalo = [painter](const QPointF& port, const QColor& color) {
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        QColor glow = color;
+        glow.setAlpha(75);
+        painter->setPen(QPen(glow, 8.0));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawEllipse(port, 9, 9);
+        painter->setPen(QPen(color, 2.8));
+        painter->setBrush(QColor("#102235"));
+        painter->drawEllipse(port, 7, 7);
+        painter->restore();
+    };
+
+    if (m_connectionSource) {
+        drawPortHalo(m_connectionSource->outputPort(), QColor("#50E3C2"));
+        if (m_hoverTarget)
+            drawPortHalo(m_hoverTarget->inputPort(), QColor("#FFD166"));
+    } else {
+        if (m_selectedConnection >= 0 && m_selectedConnection < m_connections.size()) {
+            const Connection& connection = m_connections[m_selectedConnection];
+            drawPortHalo(connection.source->outputPort(), QColor("#50E3C2"));
+            drawPortHalo(connection.target->inputPort(), QColor("#50E3C2"));
+
+            const QVector<QPointF> route = routeForConnection(connection);
+            QVector<QPointF> handles;
+            if (route.size() == 2) {
+                handles.push_back((route[0] + route[1]) * 0.5);
+            } else {
+                for (int segment = 1; segment + 1 < route.size() - 1; ++segment)
+                    handles.push_back((route[segment] + route[segment + 1]) * 0.5);
+            }
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing);
+            for (int i = 0; i < handles.size(); ++i) {
+                const bool hovered = m_hoverConnectionSegment >= 0
+                    && (route.size() == 2 || i + 1 == m_hoverConnectionSegment);
+                painter->setPen(QPen(hovered ? QColor("#FFD166") : QColor("#B8FFF1"), 1.8));
+                painter->setBrush(hovered ? QColor("#5B4A20") : QColor("#153B42"));
+                painter->drawRoundedRect(QRectF(handles[i] - QPointF(5, 5), QSizeF(10, 10)), 2, 2);
+            }
+            painter->restore();
+        }
+        if (m_hoverOutputPort)
+            drawPortHalo(m_hoverOutputPort->outputPort(), QColor("#50E3C2"));
+        if (m_hoverInputPort)
+            drawPortHalo(m_hoverInputPort->inputPort(), QColor("#FFD166"));
+    }
 }

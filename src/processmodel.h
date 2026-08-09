@@ -54,6 +54,8 @@ struct LithographyParameters {
     MaskPattern pattern = MaskPattern::LineSpace;
     int pitch = 8;
     int opening = 4;
+    double sidewallAngleDegrees = 85.0;
+    double edgeRoughnessNm = 25.0;
 };
 
 struct CoatParameters {
@@ -69,6 +71,8 @@ struct ExposureParameters {
     QString source = QStringLiteral("KrF");
     double wavelengthNm = 248.0;
     double doseMjCm2 = 25.0;
+    double sidewallAngleDegrees = 85.0;
+    double edgeRoughnessNm = 25.0;
 };
 
 struct EtchParameters {
@@ -76,6 +80,9 @@ struct EtchParameters {
     int resistMaterialId = 3;
     int depth = 3;
     int resistLoss = 1;
+    double sidewallAngleDegrees = 82.0;
+    double depthNonuniformityPercent = 8.0;
+    double sidewallRoughnessNm = 25.0;
 };
 
 struct DepositionParameters {
@@ -83,6 +90,10 @@ struct DepositionParameters {
     int resistMaterialId = 3;
     int thickness = 2;
     bool stripResistFirst = true;
+};
+
+struct PlanarizationParameters {
+    int overPolishDepth = 0;
 };
 
 struct Snapshot {
@@ -112,10 +123,16 @@ public:
     bool applyLithography(const LithographyParameters& parameters, QString* error = nullptr);
     bool applyEtch(const EtchParameters& parameters, QString* error = nullptr);
     bool applyDeposition(const DepositionParameters& parameters, QString* error = nullptr);
+    bool applyPlanarization(const PlanarizationParameters& parameters,
+                            QString* error = nullptr);
 
 private:
     [[nodiscard]] bool materialExists(int materialId) const;
     [[nodiscard]] bool isMaskOpen(MaskPattern pattern, int x, int y, int pitch, int opening) const;
+    [[nodiscard]] bool isProfiledMaskOpen(MaskPattern pattern, int x, int y, int z,
+                                          int pitch, int opening, double normalizedHeight,
+                                          int resistThickness, double sidewallAngleDegrees,
+                                          double edgeRoughnessNm) const;
     void appendSnapshot(QString title, QString description, VoxelGrid grid,
                         QMap<QString, QString> metrics);
 
