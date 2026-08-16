@@ -1,5 +1,6 @@
 #pragma once
 
+#include "measurementruler.h"
 #include "processmodel.h"
 
 #include <QMainWindow>
@@ -28,6 +29,7 @@ class MainWindow final : public QMainWindow {
 public:
     explicit MainWindow(QWidget* parent = nullptr);
     void prepareDemoWorkflow();
+    void prepareDemoRulers();
 
 private:
     void buildUi();
@@ -60,6 +62,17 @@ private:
     void saveSelectedNode();
     void openNodeProperties(WorkflowNodeItem* node);
     void simulateWorkflow();
+    void invalidateSimulation();
+    void refreshWorkflowSequence();
+    void openWorkflowStep(WorkflowNodeItem* node);
+    void configureMeasurementRuler();
+    void refreshRulerSelector(int preferredIndex = -1);
+    void startMeasurementPlacement();
+    void setRulerCenterFrom3D(int rulerIndex, const QVector3D& centerNm);
+    void toggleSelectedRulerVisibility(bool visible);
+    void updateRulerVisibilityButton();
+    void toggleAxesVisibility(bool visible);
+    void updateMeasurementReadout();
     QVariantMap defaultParameters(WorkflowStepType type) const;
     QString stepName(WorkflowStepType type) const;
     int selectedMaterialId(const QComboBox* combo) const;
@@ -74,8 +87,12 @@ private:
     int m_nextMaterialId = 5;
     bool m_loadingNode = false;
     bool m_hasProject = false;
+    bool m_hasValidSimulation = false;
     QStringList m_lastRunLabels;
+    QList<WorkflowNodeItem*> m_lastRunNodes;
     QString m_projectPath;
+    QVector<MeasurementRuler> m_measurementRulers;
+    bool m_axesVisible = true;
 
     QStackedWidget* m_pages = nullptr;
     QListWidget* m_recentProjects = nullptr;
@@ -85,6 +102,7 @@ private:
     QTableWidget* m_resistTable = nullptr;
     ProcessPaletteList* m_processPalette = nullptr;
     WorkflowCanvas* m_workflow = nullptr;
+    QHBoxLayout* m_workflowSequenceLayout = nullptr;
     QStackedWidget* m_nodeEditors = nullptr;
     QMap<int, QString> m_processNames;
     QSet<int> m_enabledProcessTypes;
@@ -114,6 +132,11 @@ private:
     QSpinBox* m_planarizationOverPolish = nullptr;
 
     ProcessView3D* m_view = nullptr;
+    QLabel* m_measurementLabel = nullptr;
+    QComboBox* m_rulerSelector = nullptr;
+    QPushButton* m_rulerVisibilityButton = nullptr;
+    QPushButton* m_pickRulerCenterButton = nullptr;
+    QPushButton* m_axesVisibilityButton = nullptr;
     QLabel* m_snapshotTitle = nullptr;
     QLabel* m_snapshotCounter = nullptr;
     QListWidget* m_timeline = nullptr;

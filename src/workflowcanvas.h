@@ -38,6 +38,7 @@ private:
 class ProcessPaletteList final : public QListWidget {
 public:
     explicit ProcessPaletteList(QWidget* parent = nullptr);
+    void addProcess(WorkflowStepType type, const QString& title);
     std::function<void(WorkflowStepType, const QPoint&)> processReleased;
     std::function<QString(WorkflowStepType)> processTitle;
 
@@ -95,6 +96,7 @@ public:
     std::function<QVariantMap(WorkflowStepType)> defaultParameters;
     std::function<QString(WorkflowStepType)> nodeTitle;
     std::function<void(WorkflowNodeItem*)> nodePropertiesRequested;
+    std::function<void()> workflowChanged;
 
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override;

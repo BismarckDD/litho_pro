@@ -53,6 +53,7 @@ int main(int argc, char* argv[])
             if (auto* button = window.findChild<QPushButton*>(QStringLiteral("simulate"))) {
                 button->click();
             }
+            window.prepareDemoRulers();
         });
         QTimer::singleShot(1400, &application, [&application, &window, outputPath] {
             const bool saved = window.grab().save(outputPath);

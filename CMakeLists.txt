@@ -15,8 +15,12 @@ endif()
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets)
 
 add_library(lithocore
+    src/measurementruler.cpp
+    src/measurementruler.h
     src/processmodel.cpp
     src/processmodel.h
+    src/snapshotserialization.cpp
+    src/snapshotserialization.h
 )
 target_link_libraries(lithocore PUBLIC Qt6::Core Qt6::Gui)
 target_include_directories(lithocore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

@@ -1,8 +1,11 @@
 #include "processmodel.h"
+#include "measurementruler.h"
+#include "snapshotserialization.h"
 
 #include <QtTest>
 
 #include <algorithm>
+#include <cmath>
 
 class ProcessModelTest final : public QObject {
     Q_OBJECT
@@ -15,6 +18,8 @@ private slots:
     void planarizationFlattensTheUpperSurface();
     void lithographyCreatesTaperedResistSidewalls();
     void etchCreatesTaperedMaterialSidewalls();
+    void measurementRulerTracksMaterialSpan();
+    void snapshotSerializationRoundTripsSimulationResult();
 };
 
 void ProcessModelTest::createsInitialMaterialStack()
@@ -182,6 +187,53 @@ void ProcessModelTest::etchCreatesTaperedMaterialSidewalls()
     }
     QVERIFY(removedAtTop > removedAtBottom);
     QVERIFY(removedAtBottom > 0);
+}
+
+void ProcessModelTest::measurementRulerTracksMaterialSpan()
+{
+    Snapshot snapshot;
+    snapshot.grid = VoxelGrid(10, 6, 6);
+    for (int x = 2; x <= 4; ++x)
+        snapshot.grid.setMaterial(x, 3, 2, 7);
+
+    MeasurementRuler ruler;
+    ruler.enabled = true;
+    ruler.centerNm = QVector3D(175.0f, 175.0f, 125.0f);
+    ruler.direction = QVector3D(1.0f, 0.0f, 0.0f);
+    const MeasurementResult result = measureMaterialSpan(snapshot, ruler);
+    QVERIFY(result.valid);
+    QCOMPARE(result.materialId, 7);
+    QVERIFY(std::abs(result.lengthNm - 150.0) < 2.0);
+
+    ruler.centerNm = QVector3D(25.0f, 25.0f, 25.0f);
+    const MeasurementResult emptyResult = measureMaterialSpan(snapshot, ruler);
+    QVERIFY(!emptyResult.valid);
+    QCOMPARE(emptyResult.materialId, ProcessSimulator::EmptyMaterial);
+}
+
+void ProcessModelTest::snapshotSerializationRoundTripsSimulationResult()
+{
+    ProcessSimulator simulator(12, 8, 16);
+    QString error;
+    QVERIFY2(simulator.applyCoat({3, 3}, &error), qPrintable(error));
+    QVERIFY2(simulator.applyExposure({3, MaskPattern::LineSpace, 6, 3,
+                                      QStringLiteral("KrF"), 248.0, 25.0}, &error),
+             qPrintable(error));
+    const Snapshot& original = simulator.currentSnapshot();
+    const QJsonObject encoded = snapshotToJson(original);
+    Snapshot restored;
+    QVERIFY2(snapshotFromJson(encoded, QSet<int>{1, 2, 3, 4}, &restored, &error),
+             qPrintable(error));
+    QCOMPARE(restored.title, original.title);
+    QCOMPARE(restored.description, original.description);
+    QCOMPARE(restored.metrics, original.metrics);
+    QCOMPARE(restored.grid.width(), original.grid.width());
+    QCOMPARE(restored.grid.depth(), original.grid.depth());
+    QCOMPARE(restored.grid.height(), original.grid.height());
+    for (int z = 0; z < original.grid.height(); ++z)
+        for (int y = 0; y < original.grid.depth(); ++y)
+            for (int x = 0; x < original.grid.width(); ++x)
+                QCOMPARE(restored.grid.materialAt(x, y, z), original.grid.materialAt(x, y, z));
 }
 
 QTEST_APPLESS_MAIN(ProcessModelTest)

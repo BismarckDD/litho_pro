@@ -56,7 +56,7 @@ QString paletteNodeTitle(WorkflowStepType type)
     return QStringLiteral("工艺节点");
 }
 
-QPixmap processDragPreview(WorkflowStepType type, const QString& title)
+QPixmap processNodePreview(WorkflowStepType type, const QString& title, const QString& hint)
 {
     QPixmap preview(196, 112);
     preview.fill(Qt::transparent);
@@ -84,12 +84,17 @@ QPixmap processDragPreview(WorkflowStepType type, const QString& title)
     hintFont.setPointSize(8);
     painter.setFont(hintFont);
     painter.drawText(QRectF(28, 70, 151, 22), Qt::AlignLeft | Qt::AlignVCenter,
-                     QStringLiteral("松开以放置到画布"));
+                     hint);
     painter.setPen(Qt::NoPen);
     painter.setBrush(accent.lighter(135));
     painter.drawEllipse(QPointF(card.left(), card.center().y()), 6, 6);
     painter.drawEllipse(QPointF(card.right(), card.center().y()), 6, 6);
     return preview;
+}
+
+QPixmap processDragPreview(WorkflowStepType type, const QString& title)
+{
+    return processNodePreview(type, title, QStringLiteral("松开以放置到画布"));
 }
 
 qreal distanceToSegment(const QPointF& point, const QPointF& a, const QPointF& b)
@@ -202,6 +207,21 @@ ProcessPaletteList::ProcessPaletteList(QWidget* parent) : QListWidget(parent)
     setDragEnabled(false);
     setSelectionMode(QAbstractItemView::SingleSelection);
     setSpacing(5);
+    setIconSize(QSize(196, 112));
+}
+
+void ProcessPaletteList::addProcess(WorkflowStepType type, const QString& title)
+{
+    auto* item = new QListWidgetItem;
+    item->setData(Qt::UserRole, static_cast<int>(type));
+    item->setSizeHint(QSize(208, 116));
+    addItem(item);
+
+    auto* card = new QLabel;
+    card->setPixmap(processNodePreview(type, title, QStringLiteral("拖动或双击添加")));
+    card->setAlignment(Qt::AlignCenter);
+    card->setAttribute(Qt::WA_TransparentForMouseEvents);
+    setItemWidget(item, card);
 }
 
 void ProcessPaletteList::mousePressEvent(QMouseEvent* event)
@@ -324,6 +344,7 @@ WorkflowNodeItem* WorkflowCanvas::addNode(WorkflowStepType type, const QString& 
     node->setSelected(true);
     ensureVisible(node, 50, 50);
     viewport()->update();
+    if (workflowChanged) workflowChanged();
     return node;
 }
 
@@ -368,6 +389,7 @@ void WorkflowCanvas::clearWorkflow()
     m_connections.clear();
     m_scene->clear();
     viewport()->update();
+    if (workflowChanged) workflowChanged();
 }
 
 void WorkflowCanvas::selectAllNodes()
@@ -396,6 +418,7 @@ void WorkflowCanvas::deleteSelectedNode()
     qDeleteAll(nodes);
     m_selectedConnection = -1;
     viewport()->update();
+    if (workflowChanged) workflowChanged();
 }
 
 void WorkflowCanvas::deleteSelectedConnection()
@@ -405,6 +428,7 @@ void WorkflowCanvas::deleteSelectedConnection()
     m_selectedConnection = -1;
     m_hoverConnectionSegment = -1;
     viewport()->update();
+    if (workflowChanged) workflowChanged();
 }
 
 void WorkflowCanvas::applyZoom(double factor)
@@ -494,6 +518,7 @@ bool WorkflowCanvas::connectNodes(WorkflowNodeItem* source, WorkflowNodeItem* ta
     m_connections.push_back({source, target, name, true, manualPoints});
     m_selectedConnection = m_connections.size() - 1;
     viewport()->update();
+    if (workflowChanged) workflowChanged();
     return true;
 }
 
@@ -504,6 +529,7 @@ void WorkflowCanvas::disconnectIncoming(WorkflowNodeItem* target)
         m_connections.end());
     m_selectedConnection = -1;
     viewport()->update();
+    if (workflowChanged) workflowChanged();
 }
 
 WorkflowNodeItem* WorkflowCanvas::parentOf(WorkflowNodeItem* node) const

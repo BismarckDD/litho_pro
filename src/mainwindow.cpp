@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 #include "processview3d.h"
+#include "snapshotserialization.h"
 #include "workflowcanvas.h"
 
 #include <QCheckBox>
@@ -40,6 +41,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QScrollArea>
 #include <QSet>
 #include <QSettings>
 #include <QSpinBox>
@@ -205,6 +207,33 @@ void MainWindow::prepareDemoWorkflow()
     m_workflow->scene()->clearSelection();
     substrate->setSelected(true);
     m_workflow->centerOn(QPointF(440, 170));
+}
+
+void MainWindow::prepareDemoRulers()
+{
+    if (!m_view || m_simulator.snapshots().isEmpty()) return;
+    const VoxelGrid& grid = m_simulator.snapshots().last().grid;
+    const auto surfaceCenter = [&grid](int x, int y) {
+        const int z = std::max(0, grid.topOccupiedZ(x, y));
+        return QVector3D((x + 0.5f) * ProcessSimulator::VoxelSizeNm,
+                         (y + 0.5f) * ProcessSimulator::VoxelSizeNm,
+                         (z + 0.5f) * ProcessSimulator::VoxelSizeNm);
+    };
+    MeasurementRuler horizontal;
+    horizontal.name = QStringLiteral("线宽 X");
+    horizontal.color = QColor(QStringLiteral("#F5C242"));
+    horizontal.enabled = true;
+    horizontal.centerNm = surfaceCenter(grid.width() / 3, grid.depth() / 2);
+    horizontal.direction = QVector3D(1, 0, 0);
+    MeasurementRuler vertical;
+    vertical.name = QStringLiteral("线宽 Y");
+    vertical.color = QColor(QStringLiteral("#50E3C2"));
+    vertical.enabled = true;
+    vertical.centerNm = surfaceCenter(grid.width() * 2 / 3, grid.depth() / 2);
+    vertical.direction = QVector3D(0, 1, 0);
+    m_measurementRulers = {horizontal, vertical};
+    m_view->setMeasurementRulers(m_measurementRulers);
+    refreshRulerSelector(0);
 }
 
 void MainWindow::buildUi()
@@ -441,6 +470,15 @@ void MainWindow::initializeNewProject(const QString& projectPath)
     m_projectPath = projectPath;
     m_hasProject = true;
     m_nextMaterialId = 5;
+    m_measurementRulers.clear();
+    m_axesVisible = true;
+    if (m_axesVisibilityButton) {
+        m_axesVisibilityButton->setChecked(true);
+        m_axesVisibilityButton->setText(QStringLiteral("XYZ 辅助线：可见"));
+    }
+    if (m_view) m_view->setAxesVisible(true);
+    if (m_view) m_view->setMeasurementRulers(m_measurementRulers);
+    refreshRulerSelector();
     m_materialTable->setRowCount(0);
     m_resistTable->setRowCount(0);
     const QVector<MaterialDefinition> materials = defaultMaterialDefinitions();
@@ -458,7 +496,7 @@ void MainWindow::initializeNewProject(const QString& projectPath)
         substrate->setSelected(true);
         m_workflow->centerOn(substrate);
     }
-    m_lastRunLabels.clear();
+    invalidateSimulation();
     if (m_timeline) m_timeline->clear();
     m_pages->setCurrentIndex(WorkflowPageIndex);
     m_saveProjectAction->setEnabled(true);
@@ -646,6 +684,53 @@ bool MainWindow::saveProjectFile(const QString& filePath, QString* error) const
     }
     root[QStringLiteral("connections")] = connectionArray;
 
+    QJsonArray rulerArray;
+    for (const MeasurementRuler& ruler : m_measurementRulers) {
+        rulerArray.append(QJsonObject{
+            {QStringLiteral("name"), ruler.name},
+            {QStringLiteral("color"), ruler.color.name(QColor::HexRgb).toUpper()},
+            {QStringLiteral("enabled"), ruler.enabled},
+            {QStringLiteral("centerXNm"), ruler.centerNm.x()},
+            {QStringLiteral("centerYNm"), ruler.centerNm.y()},
+            {QStringLiteral("centerZNm"), ruler.centerNm.z()},
+            {QStringLiteral("directionX"), ruler.direction.x()},
+            {QStringLiteral("directionY"), ruler.direction.y()},
+            {QStringLiteral("directionZ"), ruler.direction.z()}
+        });
+    }
+    root[QStringLiteral("measurementRulers")] = rulerArray;
+    root[QStringLiteral("viewSettings")] = QJsonObject{
+        {QStringLiteral("axesVisible"), m_axesVisible}
+    };
+
+    if (m_hasValidSimulation && !m_lastRunNodes.isEmpty()
+        && m_lastRunNodes.size() == m_simulator.snapshots().size()) {
+        QJsonArray simulationNodeIds;
+        QJsonArray labels;
+        QJsonArray snapshots;
+        bool referencesValid = true;
+        for (int i = 0; i < m_lastRunNodes.size(); ++i) {
+            const QString id = nodeIds.value(m_lastRunNodes[i]);
+            if (id.isEmpty()) {
+                referencesValid = false;
+                break;
+            }
+            simulationNodeIds.append(id);
+            labels.append(i < m_lastRunLabels.size() ? m_lastRunLabels[i]
+                                                     : m_lastRunNodes[i]->title());
+            snapshots.append(snapshotToJson(m_simulator.snapshots()[i]));
+        }
+        if (referencesValid) {
+            root[QStringLiteral("simulation")] = QJsonObject{
+                {QStringLiteral("version"), 1},
+                {QStringLiteral("voxelSizeNm"), ProcessSimulator::VoxelSizeNm},
+                {QStringLiteral("nodeIds"), simulationNodeIds},
+                {QStringLiteral("labels"), labels},
+                {QStringLiteral("snapshots"), snapshots}
+            };
+        }
+    }
+
     QSaveFile file(filePath);
     if (!file.open(QIODevice::WriteOnly)) {
         if (error) *error = QStringLiteral("无法写入工程文件：%1").arg(file.errorString());
@@ -677,6 +762,46 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
         || root.value(QStringLiteral("version")).toInt() != 1) {
         if (error) *error = QStringLiteral("不支持的 LithoPro 工程格式或版本。");
         return false;
+    }
+    const bool loadedAxesVisible = root.value(QStringLiteral("viewSettings")).toObject()
+        .value(QStringLiteral("axesVisible")).toBool(true);
+
+    QVector<MeasurementRuler> loadedRulers;
+    const auto appendLoadedRuler = [&](const QJsonObject& object, int index) {
+        MeasurementRuler ruler;
+        ruler.name = object.value(QStringLiteral("name")).toString(
+            QStringLiteral("标尺 %1").arg(index + 1)).trimmed();
+        ruler.color = QColor(object.value(QStringLiteral("color")).toString(
+            QStringLiteral("#F5C242")));
+        ruler.enabled = object.value(QStringLiteral("enabled")).toBool(false);
+        ruler.centerNm = QVector3D(
+            static_cast<float>(object.value(QStringLiteral("centerXNm")).toDouble(800.0)),
+            static_cast<float>(object.value(QStringLiteral("centerYNm")).toDouble(600.0)),
+            static_cast<float>(object.value(QStringLiteral("centerZNm")).toDouble(300.0)));
+        ruler.direction = QVector3D(
+            static_cast<float>(object.value(QStringLiteral("directionX")).toDouble(1.0)),
+            static_cast<float>(object.value(QStringLiteral("directionY")).toDouble(0.0)),
+            static_cast<float>(object.value(QStringLiteral("directionZ")).toDouble(0.0)));
+        if (ruler.name.isEmpty() || !ruler.color.isValid()
+            || ruler.direction.lengthSquared() < 1.0e-8f) return false;
+        ruler.direction.normalize();
+        loadedRulers.push_back(ruler);
+        return true;
+    };
+    const QJsonValue rulersValue = root.value(QStringLiteral("measurementRulers"));
+    if (rulersValue.isArray()) {
+        for (const QJsonValue& value : rulersValue.toArray()) {
+            if (!value.isObject() || !appendLoadedRuler(value.toObject(), loadedRulers.size())) {
+                if (error) *error = QStringLiteral("工程中包含无效的测量标尺。");
+                return false;
+            }
+        }
+    } else if (root.value(QStringLiteral("measurementRuler")).isObject()) {
+        // Backward compatibility with projects saved by the single-ruler version.
+        if (!appendLoadedRuler(root.value(QStringLiteral("measurementRuler")).toObject(), 0)) {
+            if (error) *error = QStringLiteral("工程中的测量标尺无效。");
+            return false;
+        }
     }
 
     QVector<MaterialDefinition> materials;
@@ -797,6 +922,61 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
         }
     }
 
+    bool hasSavedSimulation = false;
+    QStringList loadedSimulationNodeIds;
+    QStringList loadedSimulationLabels;
+    QVector<Snapshot> loadedSnapshots;
+    const QJsonValue simulationValue = root.value(QStringLiteral("simulation"));
+    if (!simulationValue.isUndefined() && !simulationValue.isNull()) {
+        if (!simulationValue.isObject()) {
+            if (error) *error = QStringLiteral("工程中的仿真结果格式无效。");
+            return false;
+        }
+        const QJsonObject simulation = simulationValue.toObject();
+        const QJsonArray savedNodeIds = simulation.value(QStringLiteral("nodeIds")).toArray();
+        const QJsonArray savedLabels = simulation.value(QStringLiteral("labels")).toArray();
+        const QJsonArray savedSnapshots = simulation.value(QStringLiteral("snapshots")).toArray();
+        if (simulation.value(QStringLiteral("version")).toInt() != 1
+            || !qFuzzyCompare(simulation.value(QStringLiteral("voxelSizeNm")).toDouble(),
+                              ProcessSimulator::VoxelSizeNm)
+            || savedNodeIds.size() != nodeRecords.size()
+            || savedLabels.size() != savedNodeIds.size()
+            || savedSnapshots.size() != savedNodeIds.size()) {
+            if (error) *error = QStringLiteral("工程中的仿真结果版本或步骤数量无效。");
+            return false;
+        }
+        QSet<QString> savedIdSet;
+        QHash<QString, int> savedOrder;
+        for (int i = 0; i < savedNodeIds.size(); ++i) {
+            const QString id = savedNodeIds[i].toString();
+            if (!nodeIds.contains(id) || savedIdSet.contains(id)) {
+                if (error) *error = QStringLiteral("仿真结果引用了无效或重复的工作流步骤。");
+                return false;
+            }
+            savedIdSet.insert(id);
+            savedOrder.insert(id, i);
+            loadedSimulationNodeIds.push_back(id);
+            loadedSimulationLabels.push_back(savedLabels[i].toString());
+            Snapshot snapshot;
+            QString snapshotError;
+            if (!savedSnapshots[i].isObject()
+                || !snapshotFromJson(savedSnapshots[i].toObject(), materialIds,
+                                     &snapshot, &snapshotError)) {
+                if (error) *error = QStringLiteral("无法恢复仿真结果的第 %1 步：%2")
+                    .arg(i + 1).arg(snapshotError);
+                return false;
+            }
+            loadedSnapshots.push_back(std::move(snapshot));
+        }
+        for (const ConnectionRecord& connection : connectionRecords) {
+            if (savedOrder.value(connection.source, -1) >= savedOrder.value(connection.target, -1)) {
+                if (error) *error = QStringLiteral("保存的仿真步骤顺序与当前工作流拓扑不一致。");
+                return false;
+            }
+        }
+        hasSavedSimulation = true;
+    }
+
     int bulkMaterialCount = 0;
     for (const MaterialDefinition& material : materials)
         if (!resistIds.contains(material.id)) ++bulkMaterialCount;
@@ -835,6 +1015,32 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
     if (substrate) substrate->setSelected(true);
     m_workflow->resetZoom();
     m_workflow->centerOn(m_workflow->scene()->itemsBoundingRect().center());
+    m_measurementRulers = loadedRulers;
+    m_axesVisible = loadedAxesVisible;
+    if (m_axesVisibilityButton) {
+        m_axesVisibilityButton->blockSignals(true);
+        m_axesVisibilityButton->setChecked(m_axesVisible);
+        m_axesVisibilityButton->setText(m_axesVisible ? QStringLiteral("XYZ 辅助线：可见")
+                                                     : QStringLiteral("XYZ 辅助线：不可见"));
+        m_axesVisibilityButton->blockSignals(false);
+    }
+    if (m_view) m_view->setAxesVisible(m_axesVisible);
+    if (m_view) m_view->setMeasurementRulers(m_measurementRulers);
+    refreshRulerSelector();
+    if (hasSavedSimulation) {
+        m_simulator.setMaterials(materials);
+        m_simulator.replaceSnapshots(std::move(loadedSnapshots));
+        m_lastRunNodes.clear();
+        for (const QString& id : loadedSimulationNodeIds)
+            m_lastRunNodes.push_back(loadedNodes.value(id));
+        m_lastRunLabels = loadedSimulationLabels;
+        m_hasValidSimulation = true;
+        refreshSnapshots();
+        refreshWorkflowSequence();
+    } else {
+        invalidateSimulation();
+        if (m_timeline) m_timeline->clear();
+    }
     m_pages->setCurrentIndex(WorkflowPageIndex);
     return true;
 }
@@ -928,11 +1134,31 @@ QWidget* MainWindow::buildWorkflowPage()
     canvasHeader->addSpacing(6);
     canvasHeader->addWidget(simulate);
     workLayout->addLayout(canvasHeader);
+
+    auto* sequenceBox = new QGroupBox(QStringLiteral("当前工作流完整顺序（点击步骤查看晶圆结构）"));
+    auto* sequenceBoxLayout = new QVBoxLayout(sequenceBox);
+    auto* sequenceScroll = new QScrollArea;
+    sequenceScroll->setWidgetResizable(true);
+    sequenceScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    sequenceScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    sequenceScroll->setFrameShape(QFrame::NoFrame);
+    sequenceScroll->setFixedHeight(82);
+    auto* sequenceContent = new QWidget;
+    m_workflowSequenceLayout = new QHBoxLayout(sequenceContent);
+    m_workflowSequenceLayout->setContentsMargins(4, 2, 4, 2);
+    m_workflowSequenceLayout->setSpacing(8);
+    sequenceScroll->setWidget(sequenceContent);
+    sequenceBoxLayout->addWidget(sequenceScroll);
+    workLayout->addWidget(sequenceBox);
+
     m_workflow = new WorkflowCanvas;
     m_workflow->defaultParameters = [this](WorkflowStepType type) { return defaultParameters(type); };
     m_workflow->nodeTitle = [this](WorkflowStepType type) { return stepName(type); };
     m_workflow->nodePropertiesRequested = [this](WorkflowNodeItem* node) {
         openNodeProperties(node);
+    };
+    m_workflow->workflowChanged = [this] {
+        invalidateSimulation();
     };
     m_processPalette->processReleased = [this](WorkflowStepType type, const QPoint& globalPosition) {
         const QPoint viewportPosition = m_workflow->viewport()->mapFromGlobal(globalPosition);
@@ -964,6 +1190,7 @@ QWidget* MainWindow::buildWorkflowPage()
     connect(zoomInButton,&QPushButton::clicked,m_workflow,&WorkflowCanvas::zoomIn);
     connect(layoutButton,&QPushButton::clicked,m_workflow,&WorkflowCanvas::autoLayout);
     connect(simulate,&QPushButton::clicked,this,[this]{simulateWorkflow();});
+    refreshWorkflowSequence();
     return page;
 }
 
@@ -1044,12 +1271,37 @@ QWidget* MainWindow::buildResultsPage()
     auto* header=new QHBoxLayout; auto* back=new QPushButton(QStringLiteral("← 返回工作流")); header->addWidget(back);
     auto* text=new QVBoxLayout; m_snapshotTitle=new QLabel; m_snapshotTitle->setObjectName(QStringLiteral("snapshotTitle"));
     m_snapshotCounter=new QLabel; m_snapshotCounter->setObjectName(QStringLiteral("snapshotCounter")); text->addWidget(m_snapshotTitle);text->addWidget(m_snapshotCounter);
-    header->addLayout(text);header->addStretch();auto* rerun=primaryButton(QStringLiteral("重新仿真"));auto* camera=new QPushButton(QStringLiteral("重置视角"));header->addWidget(rerun);header->addWidget(camera);root->addLayout(header);
-    m_view=new ProcessView3D;root->addWidget(m_view,1);
+    header->addLayout(text);header->addStretch();m_axesVisibilityButton=new QPushButton(QStringLiteral("XYZ 辅助线：可见"));m_axesVisibilityButton->setCheckable(true);m_axesVisibilityButton->setChecked(m_axesVisible);auto* rerun=primaryButton(QStringLiteral("重新仿真"));auto* ruler=new QPushButton(QStringLiteral("设置测量标尺…"));auto* camera=new QPushButton(QStringLiteral("重置视角"));header->addWidget(m_axesVisibilityButton);header->addWidget(rerun);header->addWidget(ruler);header->addWidget(camera);root->addLayout(header);
+    m_view=new ProcessView3D;m_view->setAxesVisible(m_axesVisible);m_view->setMeasurementRulers(m_measurementRulers);root->addWidget(m_view,1);
+    auto* measurementBar = new QWidget;
+    auto* measurementLayout = new QHBoxLayout(measurementBar);
+    measurementLayout->setContentsMargins(0, 0, 0, 0);
+    m_measurementLabel=new QLabel(QStringLiteral("测量标尺：尚未创建"));
+    m_measurementLabel->setStyleSheet(QStringLiteral("color:#F5C767;background:#181B20;border:1px solid #6A5424;border-radius:5px;padding:7px 10px;font-weight:700"));
+    m_rulerSelector = new QComboBox;
+    m_rulerSelector->setMinimumWidth(150);
+    m_rulerVisibilityButton = new QPushButton(QStringLiteral("当前标尺：可见"));
+    m_rulerVisibilityButton->setCheckable(true);
+    m_pickRulerCenterButton = new QPushButton(QStringLiteral("在 3D 中点选中心"));
+    measurementLayout->addWidget(m_measurementLabel, 1);
+    measurementLayout->addWidget(m_rulerSelector);
+    measurementLayout->addWidget(m_rulerVisibilityButton);
+    measurementLayout->addWidget(m_pickRulerCenterButton);
+    root->addWidget(measurementBar);
     auto* legend=new QWidget;m_legendLayout=new QHBoxLayout(legend);m_legendLayout->setContentsMargins(4,0,4,0);root->addWidget(legend);
     auto* lower=new QSplitter(Qt::Horizontal);auto* timeBox=new QGroupBox(QStringLiteral("工作流快照"));auto* timeLayout=new QVBoxLayout(timeBox);m_timeline=new QListWidget;timeLayout->addWidget(m_timeline);lower->addWidget(timeBox);
     auto* detailsBox=new QGroupBox(QStringLiteral("当前步骤参数与 Mock 指标"));auto* detailsLayout=new QVBoxLayout(detailsBox);m_details=new QTextBrowser;detailsLayout->addWidget(m_details);lower->addWidget(detailsBox);lower->setSizes({430,800});lower->setMinimumHeight(190);root->addWidget(lower);
-    connect(back,&QPushButton::clicked,this,[this]{m_pages->setCurrentIndex(WorkflowPageIndex);});connect(rerun,&QPushButton::clicked,this,[this]{simulateWorkflow();});connect(camera,&QPushButton::clicked,m_view,&ProcessView3D::resetCamera);
+    connect(back,&QPushButton::clicked,this,[this]{m_pages->setCurrentIndex(WorkflowPageIndex);});connect(m_axesVisibilityButton,&QPushButton::toggled,this,[this](bool visible){toggleAxesVisibility(visible);});connect(rerun,&QPushButton::clicked,this,[this]{simulateWorkflow();});connect(ruler,&QPushButton::clicked,this,[this]{configureMeasurementRuler();});connect(camera,&QPushButton::clicked,m_view,&ProcessView3D::resetCamera);
+    connect(m_rulerSelector, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]{ updateRulerVisibilityButton(); updateMeasurementReadout(); });
+    connect(m_rulerVisibilityButton,&QPushButton::toggled,this,[this](bool visible){toggleSelectedRulerVisibility(visible);});
+    connect(m_pickRulerCenterButton,&QPushButton::clicked,this,[this]{startMeasurementPlacement();});
+    m_view->rulerCenterPicked = [this](int index, const QVector3D& centerNm) { setRulerCenterFrom3D(index, centerNm); };
+    m_view->rulerPlacementEnded = [this] {
+        if (m_pickRulerCenterButton)
+            m_pickRulerCenterButton->setText(QStringLiteral("在 3D 中点选中心"));
+        statusBar()->clearMessage();
+    };
+    refreshRulerSelector();
     connect(m_timeline,&QListWidget::currentRowChanged,this,[this](int row){showSnapshot(row);});return page;
 }
 
@@ -1090,10 +1342,7 @@ void MainWindow::refreshProcessPalette()
     for (WorkflowStepType type : types) {
         const int id = static_cast<int>(type);
         if (!m_enabledProcessTypes.contains(id)) continue;
-        auto* item = new QListWidgetItem(QStringLiteral("  ▣  %1").arg(stepName(type)));
-        item->setData(Qt::UserRole, id);
-        item->setSizeHint(QSize(0, 48));
-        m_processPalette->addItem(item);
+        m_processPalette->addProcess(type, stepName(type));
     }
 }
 
@@ -1288,6 +1537,7 @@ void MainWindow::configureMaterialLibrary(bool resistLibrary)
         for (const MaterialDefinition& definition : definitions)
             addMaterialRow(definition, resistLibrary);
         refreshMaterialCombos();
+        invalidateSimulation();
         dialog.accept();
         statusBar()->showMessage(QStringLiteral("%1配置已更新").arg(libraryName), 3000);
     });
@@ -1512,7 +1762,10 @@ void MainWindow::saveSelectedNode()
     } else if (type == WorkflowStepType::Planarization) {
         parameters["overPolish"] = m_planarizationOverPolish->value();
     }
-    item->setParameters(parameters);
+    if (item->parameters() != parameters) {
+        item->setParameters(parameters);
+        invalidateSimulation();
+    }
 }
 
 void MainWindow::openNodeProperties(WorkflowNodeItem* node)
@@ -1532,7 +1785,6 @@ void MainWindow::openNodeProperties(WorkflowNodeItem* node)
     layout->addWidget(m_nodeEditors, 1);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
     if (dialog.exec() == QDialog::Accepted) saveSelectedNode();
@@ -1543,8 +1795,331 @@ void MainWindow::openNodeProperties(WorkflowNodeItem* node)
     m_workflow->viewport()->update();
 }
 
+void MainWindow::invalidateSimulation()
+{
+    m_hasValidSimulation = false;
+    m_lastRunNodes.clear();
+    m_lastRunLabels.clear();
+    refreshWorkflowSequence();
+}
+
+void MainWindow::refreshWorkflowSequence()
+{
+    if (!m_workflowSequenceLayout || !m_workflow) return;
+    clearLayout(m_workflowSequenceLayout);
+
+    QString topologyError;
+    QList<WorkflowNodeItem*> nodes = m_workflow->topologicalOrder(&topologyError);
+    const bool topologyValid = !nodes.isEmpty();
+    if (!topologyValid) nodes = m_workflow->nodesInOrder();
+    if (nodes.isEmpty()) {
+        auto* empty = new QLabel(QStringLiteral("添加工艺节点并连接后，将在这里显示完整顺序"));
+        empty->setObjectName(QStringLiteral("hint"));
+        m_workflowSequenceLayout->addWidget(empty);
+        m_workflowSequenceLayout->addStretch();
+        return;
+    }
+
+    for (int i = 0; i < nodes.size(); ++i) {
+        WorkflowNodeItem* node = nodes[i];
+        auto* step = new QPushButton(QStringLiteral("%1\n%2").arg(i + 1, 2, 10, QChar('0'))
+                                         .arg(node->title()));
+        step->setMinimumSize(132, 52);
+        step->setMaximumWidth(190);
+        step->setToolTip(m_hasValidSimulation
+            ? QStringLiteral("查看该步骤完成后的晶圆结构")
+            : QStringLiteral("需要先仿真，才能查看该步骤的晶圆结构"));
+        step->setStyleSheet(m_hasValidSimulation
+            ? QStringLiteral("text-align:left;border-color:#2A9D8F;background:#153932")
+            : QStringLiteral("text-align:left;border-color:#40536A;background:#172334"));
+        connect(step, &QPushButton::clicked, this, [this, node] { openWorkflowStep(node); });
+        m_workflowSequenceLayout->addWidget(step);
+        if (i + 1 < nodes.size()) {
+            auto* arrow = new QLabel(QStringLiteral("→"));
+            arrow->setStyleSheet(QStringLiteral("color:#6F87A1;font-size:18px;font-weight:700"));
+            m_workflowSequenceLayout->addWidget(arrow);
+        }
+    }
+    if (!topologyValid) {
+        auto* warning = new QLabel(QStringLiteral("⚠ %1").arg(topologyError));
+        warning->setStyleSheet(QStringLiteral("color:#E0A13B"));
+        warning->setToolTip(topologyError);
+        m_workflowSequenceLayout->addWidget(warning);
+    }
+    m_workflowSequenceLayout->addStretch();
+}
+
+void MainWindow::openWorkflowStep(WorkflowNodeItem* node)
+{
+    const int snapshotIndex = m_lastRunNodes.indexOf(node);
+    if (!m_hasValidSimulation || snapshotIndex < 0
+        || snapshotIndex >= m_simulator.snapshots().size()) {
+        QMessageBox::information(this, QStringLiteral("需要先仿真"),
+            QStringLiteral("当前工作流尚未仿真，或仿真后已经发生修改。请先点击“开始仿真”，再查看这一步的晶圆结构。"));
+        return;
+    }
+    m_pages->setCurrentIndex(ResultsPageIndex);
+    m_timeline->setCurrentRow(snapshotIndex);
+    showSnapshot(snapshotIndex);
+}
+
+void MainWindow::configureMeasurementRuler()
+{
+    if (!m_view || m_simulator.snapshots().isEmpty()) return;
+    const VoxelGrid& grid = m_simulator.snapshots().at(
+        std::clamp(m_timeline ? m_timeline->currentRow() : 0,
+                   0, static_cast<int>(m_simulator.snapshots().size()) - 1)).grid;
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("管理工程测量标尺"));
+    dialog.resize(1080, 520);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* hint = new QLabel(QStringLiteral(
+        "可创建多个工程标尺。勾选“可见”后会显示在 3D 结构中；也可关闭本窗口后选择标尺，再点击“在 3D 中点选中心”。"));
+    hint->setObjectName(QStringLiteral("hint"));
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
+    auto* table = new QTableWidget(0, 9, &dialog);
+    table->setHorizontalHeaderLabels({QStringLiteral("可见"), QStringLiteral("名称"),
+        QStringLiteral("颜色"), QStringLiteral("中心 X (nm)"), QStringLiteral("中心 Y (nm)"),
+        QStringLiteral("中心 Z (nm)"), QStringLiteral("方向 X"), QStringLiteral("方向 Y"),
+        QStringLiteral("方向 Z")});
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    for (int column = 2; column < 9; ++column)
+        table->horizontalHeader()->setSectionResizeMode(column, QHeaderView::ResizeToContents);
+    table->verticalHeader()->hide();
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    layout->addWidget(table, 1);
+
+    const auto appendRuler = [table](const MeasurementRuler& ruler) {
+        const int row = table->rowCount();
+        table->insertRow(row);
+        auto* enabled = new QTableWidgetItem;
+        enabled->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable | Qt::ItemIsSelectable);
+        enabled->setCheckState(ruler.enabled ? Qt::Checked : Qt::Unchecked);
+        enabled->setTextAlignment(Qt::AlignCenter);
+        table->setItem(row, 0, enabled);
+        table->setItem(row, 1, new QTableWidgetItem(ruler.name));
+        auto* color = new QTableWidgetItem(ruler.color.name(QColor::HexRgb).toUpper());
+        color->setBackground(ruler.color);
+        color->setForeground(ruler.color.lightnessF() > .55 ? Qt::black : Qt::white);
+        color->setTextAlignment(Qt::AlignCenter);
+        table->setItem(row, 2, color);
+        const std::array<double, 6> values{{ruler.centerNm.x(), ruler.centerNm.y(),
+            ruler.centerNm.z(), ruler.direction.x(), ruler.direction.y(), ruler.direction.z()}};
+        for (int i = 0; i < static_cast<int>(values.size()); ++i)
+            table->setItem(row, i + 3, new QTableWidgetItem(QString::number(values[i], 'f', i < 3 ? 1 : 3)));
+    };
+    for (const MeasurementRuler& ruler : m_measurementRulers) appendRuler(ruler);
+
+    const std::array<QColor, 6> colors{{QColor("#F5C242"), QColor("#50E3C2"),
+        QColor("#8B7CF6"), QColor("#FF6B7A"), QColor("#4DB6E8"), QColor("#F28C45")}};
+    const auto defaultRuler = [&] {
+        MeasurementRuler ruler;
+        ruler.name = QStringLiteral("标尺 %1").arg(table->rowCount() + 1);
+        ruler.color = colors[table->rowCount() % colors.size()];
+        ruler.enabled = true;
+        const int x = grid.width() / 2;
+        const int y = grid.depth() / 2;
+        int z = grid.topOccupiedZ(x, y);
+        if (z < 0) z = 0;
+        ruler.centerNm = QVector3D((x + 0.5f) * ProcessSimulator::VoxelSizeNm,
+                                   (y + 0.5f) * ProcessSimulator::VoxelSizeNm,
+                                   (z + 0.5f) * ProcessSimulator::VoxelSizeNm);
+        return ruler;
+    };
+    auto* rowButtons = new QHBoxLayout;
+    auto* addButton = new QPushButton(QStringLiteral("＋ 添加标尺"));
+    auto* removeButton = new QPushButton(QStringLiteral("－ 删除所选标尺"));
+    rowButtons->addWidget(addButton);rowButtons->addWidget(removeButton);rowButtons->addStretch();
+    layout->addLayout(rowButtons);
+    connect(addButton, &QPushButton::clicked, &dialog, [appendRuler, defaultRuler, table] {
+        appendRuler(defaultRuler());
+        table->selectRow(table->rowCount() - 1);
+    });
+    connect(removeButton, &QPushButton::clicked, &dialog, [table] {
+        if (table->currentRow() >= 0) table->removeRow(table->currentRow());
+    });
+    connect(table, &QTableWidget::cellDoubleClicked, &dialog, [table, &dialog](int row, int column) {
+        if (column != 2) return;
+        const QColor chosen = QColorDialog::getColor(QColor(table->item(row, 2)->text()),
+                                                      &dialog, QStringLiteral("选择标尺颜色"));
+        if (!chosen.isValid()) return;
+        table->item(row, 2)->setText(chosen.name(QColor::HexRgb).toUpper());
+        table->item(row, 2)->setBackground(chosen);
+        table->item(row, 2)->setForeground(chosen.lightnessF() > .55 ? Qt::black : Qt::white);
+    });
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        QVector<MeasurementRuler> rulers;
+        for (int row = 0; row < table->rowCount(); ++row) {
+            MeasurementRuler ruler;
+            ruler.enabled = table->item(row, 0)->checkState() == Qt::Checked;
+            ruler.name = table->item(row, 1)->text().trimmed();
+            ruler.color = QColor(table->item(row, 2)->text().trimmed());
+            bool valuesValid = !ruler.name.isEmpty() && ruler.color.isValid();
+            std::array<double, 6> values{};
+            for (int i = 0; i < static_cast<int>(values.size()); ++i) {
+                bool ok = false;
+                values[i] = table->item(row, i + 3)->text().toDouble(&ok);
+                valuesValid = valuesValid && ok;
+            }
+            ruler.centerNm = QVector3D(values[0], values[1], values[2]);
+            ruler.direction = QVector3D(values[3], values[4], values[5]);
+            const bool centerInside = values[0] >= 0 && values[1] >= 0 && values[2] >= 0
+                && values[0] < grid.width() * ProcessSimulator::VoxelSizeNm
+                && values[1] < grid.depth() * ProcessSimulator::VoxelSizeNm
+                && values[2] < grid.height() * ProcessSimulator::VoxelSizeNm;
+            if (!valuesValid || !centerInside || ruler.direction.lengthSquared() < 1.0e-8f) {
+                QMessageBox::warning(&dialog, QStringLiteral("标尺参数无效"),
+                    QStringLiteral("第 %1 行的名称、颜色、中心坐标或方向向量无效。方向不能为零，中心必须位于仿真区域内。")
+                        .arg(row + 1));
+                return;
+            }
+            ruler.direction.normalize();
+            rulers.push_back(ruler);
+        }
+        m_measurementRulers = rulers;
+        dialog.accept();
+    });
+    if (dialog.exec() != QDialog::Accepted) return;
+    m_view->setMeasurementRulers(m_measurementRulers);
+    refreshRulerSelector(m_measurementRulers.isEmpty() ? -1 : m_measurementRulers.size() - 1);
+    statusBar()->showMessage(QStringLiteral("工程测量标尺已更新；保存工程后可永久保留"), 4000);
+}
+
+void MainWindow::refreshRulerSelector(int preferredIndex)
+{
+    if (!m_rulerSelector) return;
+    const int previous = preferredIndex >= 0 ? preferredIndex : m_rulerSelector->currentIndex();
+    m_rulerSelector->blockSignals(true);
+    m_rulerSelector->clear();
+    for (int i = 0; i < m_measurementRulers.size(); ++i) {
+        const MeasurementRuler& ruler = m_measurementRulers[i];
+        m_rulerSelector->addItem(QStringLiteral("%1%2").arg(ruler.name,
+            ruler.enabled ? QString() : QStringLiteral("（停用）")), i);
+    }
+    if (!m_measurementRulers.isEmpty())
+        m_rulerSelector->setCurrentIndex(std::clamp(
+            previous, 0, static_cast<int>(m_measurementRulers.size()) - 1));
+    m_rulerSelector->setEnabled(!m_measurementRulers.isEmpty());
+    if (m_pickRulerCenterButton) m_pickRulerCenterButton->setEnabled(!m_measurementRulers.isEmpty());
+    m_rulerSelector->blockSignals(false);
+    updateRulerVisibilityButton();
+    updateMeasurementReadout();
+}
+
+void MainWindow::updateRulerVisibilityButton()
+{
+    if (!m_rulerVisibilityButton) return;
+    const int index = m_rulerSelector ? m_rulerSelector->currentIndex() : -1;
+    const bool hasRuler = index >= 0 && index < m_measurementRulers.size();
+    const bool visible = hasRuler && m_measurementRulers[index].enabled;
+    m_rulerVisibilityButton->blockSignals(true);
+    m_rulerVisibilityButton->setEnabled(hasRuler);
+    m_rulerVisibilityButton->setChecked(visible);
+    m_rulerVisibilityButton->setText(visible ? QStringLiteral("当前标尺：可见")
+                                             : QStringLiteral("当前标尺：不可见"));
+    m_rulerVisibilityButton->setToolTip(hasRuler
+        ? QStringLiteral("只切换当前选中的标尺，不影响其他标尺")
+        : QStringLiteral("请先创建并选择一个标尺"));
+    m_rulerVisibilityButton->blockSignals(false);
+}
+
+void MainWindow::toggleSelectedRulerVisibility(bool visible)
+{
+    const int index = m_rulerSelector ? m_rulerSelector->currentIndex() : -1;
+    if (index < 0 || index >= m_measurementRulers.size()) return;
+    m_measurementRulers[index].enabled = visible;
+    m_view->setMeasurementRulers(m_measurementRulers);
+    refreshRulerSelector(index);
+    statusBar()->showMessage(QStringLiteral("“%1”已设为%2；其他标尺未改变")
+        .arg(m_measurementRulers[index].name,
+             visible ? QStringLiteral("可见") : QStringLiteral("不可见")), 3000);
+}
+
+void MainWindow::toggleAxesVisibility(bool visible)
+{
+    m_axesVisible = visible;
+    if (m_view) m_view->setAxesVisible(visible);
+    if (m_axesVisibilityButton)
+        m_axesVisibilityButton->setText(visible ? QStringLiteral("XYZ 辅助线：可见")
+                                                : QStringLiteral("XYZ 辅助线：不可见"));
+}
+
+void MainWindow::startMeasurementPlacement()
+{
+    if (m_measurementRulers.isEmpty()) {
+        configureMeasurementRuler();
+        if (m_measurementRulers.isEmpty()) return;
+    }
+    const int index = m_rulerSelector ? m_rulerSelector->currentIndex() : 0;
+    if (index < 0 || index >= m_measurementRulers.size()) return;
+    m_view->beginRulerPlacement(index);
+    m_pickRulerCenterButton->setText(QStringLiteral("请点击 3D 材料表面…"));
+    statusBar()->showMessage(QStringLiteral("正在设置“%1”的中心：左键点击材料表面，右键或 Esc 取消")
+                             .arg(m_measurementRulers[index].name));
+}
+
+void MainWindow::setRulerCenterFrom3D(int rulerIndex, const QVector3D& centerNm)
+{
+    if (rulerIndex < 0 || rulerIndex >= m_measurementRulers.size()) return;
+    m_measurementRulers[rulerIndex].centerNm = centerNm;
+    m_measurementRulers[rulerIndex].enabled = true;
+    m_view->setMeasurementRulers(m_measurementRulers);
+    refreshRulerSelector(rulerIndex);
+    statusBar()->showMessage(QStringLiteral("已从 3D 结构设置“%1”的中心并启用标尺")
+                             .arg(m_measurementRulers[rulerIndex].name), 4000);
+}
+
+void MainWindow::updateMeasurementReadout()
+{
+    if (!m_measurementLabel || !m_view) return;
+    if (m_measurementRulers.isEmpty()) {
+        m_measurementLabel->setText(QStringLiteral("测量标尺：尚未创建，请点击“设置测量标尺…”"));
+        return;
+    }
+    const int index = m_rulerSelector ? m_rulerSelector->currentIndex() : 0;
+    if (index < 0 || index >= m_measurementRulers.size()) return;
+    const MeasurementRuler& ruler = m_measurementRulers[index];
+    if (!ruler.enabled) {
+        m_measurementLabel->setText(QStringLiteral("%1：当前不可见，可点击右侧按钮重新显示")
+                                    .arg(ruler.name));
+        return;
+    }
+    if (index >= m_view->measurementResults().size()) return;
+    const MeasurementResult& result = m_view->measurementResults()[index];
+    if (!result.valid) {
+        m_measurementLabel->setText(QStringLiteral("%1：%2；可使用“在 3D 中点选中心”重新定位")
+                                    .arg(ruler.name, result.message));
+        return;
+    }
+    QString materialName = QStringLiteral("材料 #%1").arg(result.materialId);
+    for (const MaterialDefinition& material : m_simulator.materials()) {
+        if (material.id == result.materialId) {
+            materialName = material.name;
+            break;
+        }
+    }
+    const QVector3D& center = ruler.centerNm;
+    const QVector3D& direction = ruler.direction;
+    m_measurementLabel->setText(QStringLiteral(
+        "%1：%2 · 连续长度 %3 nm · 中心 (%4, %5, %6) nm · 方向 (%7, %8, %9)")
+        .arg(ruler.name, materialName)
+        .arg(result.lengthNm, 0, 'f', 1)
+        .arg(center.x(), 0, 'f', 1).arg(center.y(), 0, 'f', 1).arg(center.z(), 0, 'f', 1)
+        .arg(direction.x(), 0, 'f', 3).arg(direction.y(), 0, 'f', 3)
+        .arg(direction.z(), 0, 'f', 3));
+}
+
 void MainWindow::simulateWorkflow()
 {
+    invalidateSimulation();
     QString error;
     const auto materials = readMaterials(&error);
     if (materials.isEmpty()) { showError(error); return; }
@@ -1631,11 +2206,15 @@ void MainWindow::simulateWorkflow()
         resultSnapshots.push_back(worker.currentSnapshot());
     }
     m_simulator.replaceSnapshots(std::move(resultSnapshots));
+    m_lastRunNodes = workflowNodes;
+    m_hasValidSimulation = true;
+    refreshWorkflowSequence();
     refreshSnapshots();
     m_pages->setCurrentIndex(ResultsPageIndex);
+    statusBar()->showMessage(QStringLiteral("仿真完成；保存工程即可同时保存全部步骤的仿真结果"), 5000);
 }
 
 void MainWindow::refreshSnapshots(){m_timeline->blockSignals(true);m_timeline->clear();for(int i=0;i<m_simulator.snapshots().size();++i)m_timeline->addItem(QStringLiteral("%1  %2").arg(i+1,2,10,QChar('0')).arg(i<m_lastRunLabels.size()?m_lastRunLabels[i]:m_simulator.snapshots()[i].title));m_timeline->setCurrentRow(m_timeline->count()-1);m_timeline->blockSignals(false);showSnapshot(m_timeline->count()-1);}
-void MainWindow::showSnapshot(int i){if(i<0||i>=m_simulator.snapshots().size())return;const Snapshot& s=m_simulator.snapshots()[i];QString label=i<m_lastRunLabels.size()?m_lastRunLabels[i]:s.title;m_snapshotTitle->setText(QStringLiteral("步骤 %1 · %2").arg(i+1).arg(label));m_snapshotCounter->setText(QStringLiteral("快照 %1 / %2 · 左键旋转 · 滚轮缩放 · 双击复位").arg(i+1).arg(m_simulator.snapshots().size()));m_view->setScene(s,m_simulator.materials());updateLegend(s);QString html=QStringLiteral("<p style='color:#B9C9DB'>%1</p><table width='100%' cellpadding='5'>").arg(s.description.toHtmlEscaped());for(auto it=s.metrics.cbegin();it!=s.metrics.cend();++it)html+=QStringLiteral("<tr><td style='color:#7F94AA'>%1</td><td><b>%2</b></td></tr>").arg(it.key().toHtmlEscaped(),it.value().toHtmlEscaped());m_details->setHtml(html+"</table>");}
+void MainWindow::showSnapshot(int i){if(i<0||i>=m_simulator.snapshots().size())return;const Snapshot& s=m_simulator.snapshots()[i];QString label=i<m_lastRunLabels.size()?m_lastRunLabels[i]:s.title;m_snapshotTitle->setText(QStringLiteral("步骤 %1 · %2").arg(i+1).arg(label));m_snapshotCounter->setText(QStringLiteral("快照 %1 / %2 · 左键旋转 · 滚轮缩放 · 双击复位").arg(i+1).arg(m_simulator.snapshots().size()));m_view->setScene(s,m_simulator.materials());updateMeasurementReadout();updateLegend(s);QString html=QStringLiteral("<p style='color:#B9C9DB'>%1</p><table width='100%' cellpadding='5'>").arg(s.description.toHtmlEscaped());for(auto it=s.metrics.cbegin();it!=s.metrics.cend();++it)html+=QStringLiteral("<tr><td style='color:#7F94AA'>%1</td><td><b>%2</b></td></tr>").arg(it.key().toHtmlEscaped(),it.value().toHtmlEscaped());m_details->setHtml(html+"</table>");}
 void MainWindow::updateLegend(const Snapshot& s){clearLayout(m_legendLayout);auto* head=new QLabel(QStringLiteral("材料图例"));head->setStyleSheet("color:#7F94AA;font-weight:700");m_legendLayout->addWidget(head);for(const auto& m:m_simulator.materials()){int count=s.grid.countMaterial(m.id);if(!count)continue;auto* l=new QLabel(QStringLiteral("  %1 · %2").arg(m.name).arg(count));l->setStyleSheet(QStringLiteral("border-left:12px solid %1;padding-left:6px").arg(m.color.name()));m_legendLayout->addWidget(l);}m_legendLayout->addStretch();}
 void MainWindow::showError(const QString& m){QMessageBox::warning(this,QStringLiteral("仿真无法继续"),m);}
