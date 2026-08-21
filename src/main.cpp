@@ -6,6 +6,7 @@
 #include <QIcon>
 #include <QPushButton>
 #include <QSurfaceFormat>
+#include <QTabWidget>
 #include <QTimer>
 
 int main(int argc, char* argv[])
@@ -31,6 +32,11 @@ int main(int argc, char* argv[])
         QStringLiteral("运行完整闭环并把窗口截图保存到指定文件后退出。"),
         QStringLiteral("file"));
     parser.addOption(screenshotOption);
+    QCommandLineOption renderControlsScreenshotOption(
+        QStringList{QStringLiteral("render-controls-screenshot")},
+        QStringLiteral("运行完整闭环并截取结构显示控制页。"),
+        QStringLiteral("file"));
+    parser.addOption(renderControlsScreenshotOption);
     QCommandLineOption workflowScreenshotOption(
         QStringList{QStringLiteral("workflow-screenshot")},
         QStringLiteral("把工作流搭建页截图保存到指定文件后退出。"),
@@ -44,10 +50,19 @@ int main(int argc, char* argv[])
     parser.process(application);
 
     MainWindow window;
-    window.show();
+    const bool screenshotMode = parser.isSet(screenshotOption)
+        || parser.isSet(renderControlsScreenshotOption)
+        || parser.isSet(workflowScreenshotOption)
+        || parser.isSet(welcomeScreenshotOption);
+    if (screenshotMode)
+        window.show();
+    else
+        window.showMaximized();
 
-    if (parser.isSet(screenshotOption)) {
-        const QString outputPath = parser.value(screenshotOption);
+    if (parser.isSet(screenshotOption) || parser.isSet(renderControlsScreenshotOption)) {
+        const bool showRenderControls = parser.isSet(renderControlsScreenshotOption);
+        const QString outputPath = parser.value(showRenderControls
+            ? renderControlsScreenshotOption : screenshotOption);
         QTimer::singleShot(150, &window, [&window] {
             window.prepareDemoWorkflow();
             if (auto* button = window.findChild<QPushButton*>(QStringLiteral("simulate"))) {
@@ -55,7 +70,13 @@ int main(int argc, char* argv[])
             }
             window.prepareDemoRulers();
         });
-        QTimer::singleShot(1400, &application, [&application, &window, outputPath] {
+        QTimer::singleShot(1200, &window, [&window, showRenderControls] {
+            if (showRenderControls) {
+                if (auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("resultTabs")))
+                    tabs->setCurrentIndex(1);
+            }
+        });
+        QTimer::singleShot(1500, &application, [&application, &window, outputPath] {
             const bool saved = window.grab().save(outputPath);
             application.exit(saved ? 0 : 2);
         });

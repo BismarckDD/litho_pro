@@ -9,6 +9,7 @@
 #include <QOpenGLVertexArrayObject>
 #include <QOpenGLWidget>
 #include <QMatrix4x4>
+#include <QMap>
 #include <QPoint>
 #include <QVector>
 
@@ -21,12 +22,18 @@ class QWidget;
 
 class ProcessView3D final : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
 public:
+    struct RegionFilter {
+        bool enabled = false;
+        int minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
+    };
     explicit ProcessView3D(QWidget* parent = nullptr);
     ~ProcessView3D() override;
 
     void setScene(const Snapshot& snapshot, const QVector<MaterialDefinition>& materials);
     void setMeasurementRulers(const QVector<MeasurementRuler>& rulers);
     void setAxesVisible(bool visible);
+    void setMaterialRendering(const QMap<int, double>& opacity);
+    void setRegionFilter(const RegionFilter& region);
     [[nodiscard]] bool axesVisible() const { return m_axesVisible; }
     [[nodiscard]] const QVector<MeasurementResult>& measurementResults() const { return m_measurementResults; }
     void beginRulerPlacement(int rulerIndex);
@@ -79,4 +86,6 @@ private:
     QWidget* m_axesOverlay = nullptr;
     QMatrix4x4 m_axesMvp;
     bool m_axesVisible = true;
+    QMap<int, double> m_materialOpacity;
+    RegionFilter m_regionFilter;
 };

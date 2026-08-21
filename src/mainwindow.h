@@ -2,6 +2,7 @@
 
 #include "measurementruler.h"
 #include "processmodel.h"
+#include "processview3d.h"
 
 #include <QMainWindow>
 #include <QMap>
@@ -20,7 +21,6 @@ class QStackedWidget;
 class QTableWidget;
 class QTextBrowser;
 class ProcessPaletteList;
-class ProcessView3D;
 class WorkflowCanvas;
 class WorkflowNodeItem;
 enum class WorkflowStepType;
@@ -72,6 +72,9 @@ private:
     void toggleSelectedRulerVisibility(bool visible);
     void updateRulerVisibilityButton();
     void toggleAxesVisibility(bool visible);
+    void refreshRenderControls();
+    void applyMaterialRendering();
+    void confirmRegionFilter();
     void updateMeasurementReadout();
     QVariantMap defaultParameters(WorkflowStepType type) const;
     QString stepName(WorkflowStepType type) const;
@@ -93,6 +96,8 @@ private:
     QString m_projectPath;
     QVector<MeasurementRuler> m_measurementRulers;
     bool m_axesVisible = true;
+    QMap<int, double> m_materialOpacity;
+    ProcessView3D::RegionFilter m_regionFilter;
 
     QStackedWidget* m_pages = nullptr;
     QListWidget* m_recentProjects = nullptr;
@@ -137,6 +142,14 @@ private:
     QPushButton* m_rulerVisibilityButton = nullptr;
     QPushButton* m_pickRulerCenterButton = nullptr;
     QPushButton* m_axesVisibilityButton = nullptr;
+    QTableWidget* m_renderMaterialTable = nullptr;
+    QCheckBox* m_regionEnabled = nullptr;
+    QSpinBox* m_regionMinX = nullptr;
+    QSpinBox* m_regionMaxX = nullptr;
+    QSpinBox* m_regionMinY = nullptr;
+    QSpinBox* m_regionMaxY = nullptr;
+    QSpinBox* m_regionMinZ = nullptr;
+    QSpinBox* m_regionMaxZ = nullptr;
     QLabel* m_snapshotTitle = nullptr;
     QLabel* m_snapshotCounter = nullptr;
     QListWidget* m_timeline = nullptr;

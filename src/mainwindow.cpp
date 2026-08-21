@@ -50,7 +50,9 @@
 #include <QStatusBar>
 #include <QStandardPaths>
 #include <QTableWidget>
+#include <QTabWidget>
 #include <QTextBrowser>
+#include <QTimer>
 #include <QVariantMap>
 #include <QVBoxLayout>
 #include <QtMath>
@@ -472,6 +474,8 @@ void MainWindow::initializeNewProject(const QString& projectPath)
     m_nextMaterialId = 5;
     m_measurementRulers.clear();
     m_axesVisible = true;
+    m_materialOpacity.clear();
+    m_regionFilter = {};
     if (m_axesVisibilityButton) {
         m_axesVisibilityButton->setChecked(true);
         m_axesVisibilityButton->setText(QStringLiteral("XYZ 辅助线：可见"));
@@ -485,6 +489,7 @@ void MainWindow::initializeNewProject(const QString& projectPath)
     m_simulator.setMaterials(materials);
     for (const MaterialDefinition& material : materials)
         addMaterialRow(material, material.id == 3);
+    refreshRenderControls();
     refreshMaterialCombos();
     m_workflow->clearWorkflow();
     addWorkflowStep(WorkflowStepType::Substrate);
@@ -702,6 +707,19 @@ bool MainWindow::saveProjectFile(const QString& filePath, QString* error) const
     root[QStringLiteral("viewSettings")] = QJsonObject{
         {QStringLiteral("axesVisible"), m_axesVisible}
     };
+    QJsonArray materialRenderArray;
+    for (auto it = m_materialOpacity.cbegin(); it != m_materialOpacity.cend(); ++it)
+        materialRenderArray.append(QJsonObject{{QStringLiteral("materialId"), it.key()},
+                                               {QStringLiteral("opacity"), it.value()}});
+    root[QStringLiteral("renderSettings")] = QJsonObject{
+        {QStringLiteral("materials"), materialRenderArray},
+        {QStringLiteral("region"), QJsonObject{
+            {QStringLiteral("enabled"), m_regionFilter.enabled},
+            {QStringLiteral("minXNm"), m_regionFilter.minX * 50}, {QStringLiteral("maxXNm"), m_regionFilter.maxX * 50},
+            {QStringLiteral("minYNm"), m_regionFilter.minY * 50}, {QStringLiteral("maxYNm"), m_regionFilter.maxY * 50},
+            {QStringLiteral("minZNm"), m_regionFilter.minZ * 50}, {QStringLiteral("maxZNm"), m_regionFilter.maxZ * 50}
+        }}
+    };
 
     if (m_hasValidSimulation && !m_lastRunNodes.isEmpty()
         && m_lastRunNodes.size() == m_simulator.snapshots().size()) {
@@ -765,6 +783,22 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
     }
     const bool loadedAxesVisible = root.value(QStringLiteral("viewSettings")).toObject()
         .value(QStringLiteral("axesVisible")).toBool(true);
+    QMap<int, double> loadedMaterialOpacity;
+    const QJsonObject loadedRenderSettings = root.value(QStringLiteral("renderSettings")).toObject();
+    for (const QJsonValue& value : loadedRenderSettings.value(QStringLiteral("materials")).toArray()) {
+        const QJsonObject state = value.toObject();
+        loadedMaterialOpacity[state.value(QStringLiteral("materialId")).toInt()] =
+            std::clamp(state.value(QStringLiteral("opacity")).toDouble(1.0), 0.0, 1.0);
+    }
+    const QJsonObject loadedRegionObject = loadedRenderSettings.value(QStringLiteral("region")).toObject();
+    ProcessView3D::RegionFilter loadedRegion;
+    loadedRegion.enabled = loadedRegionObject.value(QStringLiteral("enabled")).toBool(false);
+    loadedRegion.minX = loadedRegionObject.value(QStringLiteral("minXNm")).toInt() / 50;
+    loadedRegion.maxX = loadedRegionObject.value(QStringLiteral("maxXNm")).toInt() / 50;
+    loadedRegion.minY = loadedRegionObject.value(QStringLiteral("minYNm")).toInt() / 50;
+    loadedRegion.maxY = loadedRegionObject.value(QStringLiteral("maxYNm")).toInt() / 50;
+    loadedRegion.minZ = loadedRegionObject.value(QStringLiteral("minZNm")).toInt() / 50;
+    loadedRegion.maxZ = loadedRegionObject.value(QStringLiteral("maxZNm")).toInt() / 50;
 
     QVector<MeasurementRuler> loadedRulers;
     const auto appendLoadedRuler = [&](const QJsonObject& object, int index) {
@@ -1017,6 +1051,8 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
     m_workflow->centerOn(m_workflow->scene()->itemsBoundingRect().center());
     m_measurementRulers = loadedRulers;
     m_axesVisible = loadedAxesVisible;
+    m_materialOpacity = loadedMaterialOpacity;
+    m_regionFilter = loadedRegion;
     if (m_axesVisibilityButton) {
         m_axesVisibilityButton->blockSignals(true);
         m_axesVisibilityButton->setChecked(m_axesVisible);
@@ -1025,6 +1061,7 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
         m_axesVisibilityButton->blockSignals(false);
     }
     if (m_view) m_view->setAxesVisible(m_axesVisible);
+    refreshRenderControls();
     if (m_view) m_view->setMeasurementRulers(m_measurementRulers);
     refreshRulerSelector();
     if (hasSavedSimulation) {
@@ -1273,6 +1310,67 @@ QWidget* MainWindow::buildResultsPage()
     m_snapshotCounter=new QLabel; m_snapshotCounter->setObjectName(QStringLiteral("snapshotCounter")); text->addWidget(m_snapshotTitle);text->addWidget(m_snapshotCounter);
     header->addLayout(text);header->addStretch();m_axesVisibilityButton=new QPushButton(QStringLiteral("XYZ 辅助线：可见"));m_axesVisibilityButton->setCheckable(true);m_axesVisibilityButton->setChecked(m_axesVisible);auto* rerun=primaryButton(QStringLiteral("重新仿真"));auto* ruler=new QPushButton(QStringLiteral("设置测量标尺…"));auto* camera=new QPushButton(QStringLiteral("重置视角"));header->addWidget(m_axesVisibilityButton);header->addWidget(rerun);header->addWidget(ruler);header->addWidget(camera);root->addLayout(header);
     m_view=new ProcessView3D;m_view->setAxesVisible(m_axesVisible);m_view->setMeasurementRulers(m_measurementRulers);root->addWidget(m_view,1);
+    auto* renderBox = new QWidget;
+    auto* renderLayout = new QHBoxLayout(renderBox);
+    renderLayout->setContentsMargins(8, 6, 8, 6);
+    renderLayout->setSpacing(0);
+    auto* renderSplitter = new QSplitter(Qt::Horizontal);
+    renderSplitter->setChildrenCollapsible(false);
+    renderSplitter->setHandleWidth(6);
+    renderLayout->addWidget(renderSplitter);
+    m_renderMaterialTable = new QTableWidget;
+    m_renderMaterialTable->setColumnCount(3);
+    m_renderMaterialTable->setHorizontalHeaderLabels({QStringLiteral("材料"), QStringLiteral("显示"), QStringLiteral("透明度")});
+    m_renderMaterialTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    m_renderMaterialTable->horizontalHeader()->setDefaultAlignment(Qt::AlignCenter);
+    m_renderMaterialTable->setColumnWidth(0, 360);
+    m_renderMaterialTable->setColumnWidth(1, 120);
+    m_renderMaterialTable->setColumnWidth(2, 120);
+    m_renderMaterialTable->horizontalHeader()->setFixedHeight(26);
+    m_renderMaterialTable->verticalHeader()->setVisible(false);
+    m_renderMaterialTable->verticalHeader()->setDefaultSectionSize(25);
+    m_renderMaterialTable->setMaximumHeight(138);
+    renderSplitter->addWidget(m_renderMaterialTable);
+    auto* regionWidget = new QWidget;
+    auto* regionForm = new QFormLayout(regionWidget);
+    regionForm->setContentsMargins(4, 0, 4, 0);
+    regionForm->setHorizontalSpacing(8);
+    regionForm->setVerticalSpacing(3);
+    m_regionEnabled = new QCheckBox(QStringLiteral("区域过滤已启用"));
+    m_regionEnabled->setToolTip(QStringLiteral("点击“确认区域”会自动启用；取消勾选会立即恢复完整结构"));
+    const auto makeRegionSpin = [] { auto* s = new QSpinBox; s->setRange(0, 50000); s->setSingleStep(50); s->setSuffix(QStringLiteral(" nm")); s->setMinimumWidth(112); s->setFixedHeight(27); return s; };
+    m_regionMinX=makeRegionSpin();m_regionMaxX=makeRegionSpin();m_regionMinY=makeRegionSpin();m_regionMaxY=makeRegionSpin();m_regionMinZ=makeRegionSpin();m_regionMaxZ=makeRegionSpin();
+    auto* xRow=new QWidget;auto* xLayout=new QHBoxLayout(xRow);xLayout->setContentsMargins(0,0,0,0);xLayout->addWidget(m_regionMinX);xLayout->addWidget(m_regionMaxX);
+    auto* yRow=new QWidget;auto* yLayout=new QHBoxLayout(yRow);yLayout->setContentsMargins(0,0,0,0);yLayout->addWidget(m_regionMinY);yLayout->addWidget(m_regionMaxY);
+    auto* zRow=new QWidget;auto* zLayout=new QHBoxLayout(zRow);zLayout->setContentsMargins(0,0,0,0);zLayout->addWidget(m_regionMinZ);zLayout->addWidget(m_regionMaxZ);
+    auto* confirmRegion = new QPushButton(QStringLiteral("确认区域（仅显示范围内）"));
+    confirmRegion->setFixedHeight(28);
+    regionForm->addRow(m_regionEnabled);regionForm->addRow(QStringLiteral("X 最小 / 最大"),xRow);regionForm->addRow(QStringLiteral("Y 最小 / 最大"),yRow);regionForm->addRow(QStringLiteral("Z 最小 / 最大"),zRow);regionForm->addRow(QString(),confirmRegion);
+    renderSplitter->addWidget(regionWidget);
+    renderSplitter->setStretchFactor(0, 3);
+    renderSplitter->setStretchFactor(1, 2);
+    renderSplitter->setSizes({600, 400});
+    const auto normalizeMaterialColumns = [this] {
+        if (!m_renderMaterialTable || m_renderMaterialTable->property("normalizingColumns").toBool()) return;
+        const int available = m_renderMaterialTable->viewport()->width();
+        const int total = m_renderMaterialTable->columnWidth(0)
+            + m_renderMaterialTable->columnWidth(1) + m_renderMaterialTable->columnWidth(2);
+        if (available <= 3 || total <= 0) return;
+        m_renderMaterialTable->setProperty("normalizingColumns", true);
+        const int first = std::max(1, qRound(available * m_renderMaterialTable->columnWidth(0) / static_cast<double>(total)));
+        const int second = std::max(1, qRound(available * m_renderMaterialTable->columnWidth(1) / static_cast<double>(total)));
+        m_renderMaterialTable->setColumnWidth(0, first);
+        m_renderMaterialTable->setColumnWidth(1, second);
+        m_renderMaterialTable->setColumnWidth(2, std::max(1, available - first - second));
+        m_renderMaterialTable->setProperty("normalizingColumns", false);
+    };
+    connect(renderSplitter, &QSplitter::splitterMoved, this, [normalizeMaterialColumns](int, int) {
+        QTimer::singleShot(0, normalizeMaterialColumns);
+    });
+    connect(m_renderMaterialTable->horizontalHeader(), &QHeaderView::sectionResized,
+            this, [normalizeMaterialColumns](int, int, int) {
+        QTimer::singleShot(0, normalizeMaterialColumns);
+    });
     auto* measurementBar = new QWidget;
     auto* measurementLayout = new QHBoxLayout(measurementBar);
     measurementLayout->setContentsMargins(0, 0, 0, 0);
@@ -1289,12 +1387,42 @@ QWidget* MainWindow::buildResultsPage()
     measurementLayout->addWidget(m_pickRulerCenterButton);
     root->addWidget(measurementBar);
     auto* legend=new QWidget;m_legendLayout=new QHBoxLayout(legend);m_legendLayout->setContentsMargins(4,0,4,0);root->addWidget(legend);
-    auto* lower=new QSplitter(Qt::Horizontal);auto* timeBox=new QGroupBox(QStringLiteral("工作流快照"));auto* timeLayout=new QVBoxLayout(timeBox);m_timeline=new QListWidget;timeLayout->addWidget(m_timeline);lower->addWidget(timeBox);
-    auto* detailsBox=new QGroupBox(QStringLiteral("当前步骤参数与 Mock 指标"));auto* detailsLayout=new QVBoxLayout(detailsBox);m_details=new QTextBrowser;detailsLayout->addWidget(m_details);lower->addWidget(detailsBox);lower->setSizes({430,800});lower->setMinimumHeight(190);root->addWidget(lower);
+    auto* resultTabs = new QTabWidget;
+    resultTabs->setObjectName(QStringLiteral("resultTabs"));
+    auto* workflowResultTab = new QWidget;
+    auto* workflowResultLayout = new QVBoxLayout(workflowResultTab);
+    workflowResultLayout->setContentsMargins(0, 0, 0, 0);
+    auto* workflowSplitter = new QSplitter(Qt::Horizontal);
+    auto* timeBox=new QWidget;auto* timeLayout=new QVBoxLayout(timeBox);timeLayout->setContentsMargins(8,8,8,8);m_timeline=new QListWidget;timeLayout->addWidget(m_timeline);
+    workflowSplitter->addWidget(timeBox);
+    auto* detailsBox=new QGroupBox(QStringLiteral("当前步骤参数与 Mock 指标"));auto* detailsLayout=new QVBoxLayout(detailsBox);m_details=new QTextBrowser;detailsLayout->addWidget(m_details);workflowSplitter->addWidget(detailsBox);
+    workflowSplitter->setSizes({430,1200});
+    workflowResultLayout->addWidget(workflowSplitter);
+    resultTabs->addTab(workflowResultTab, QStringLiteral("工作流快照与步骤参数"));
+    resultTabs->addTab(renderBox, QStringLiteral("结构显示控制"));
+    connect(resultTabs, &QTabWidget::currentChanged, this, [this](int index) {
+        if (index != 1 || !m_renderMaterialTable
+            || m_renderMaterialTable->property("ratioInitialized").toBool()) return;
+        const int width = std::max(10, m_renderMaterialTable->viewport()->width());
+        m_renderMaterialTable->setColumnWidth(0, width * 6 / 10);
+        m_renderMaterialTable->setColumnWidth(1, width * 2 / 10);
+        m_renderMaterialTable->setColumnWidth(2, width - width * 8 / 10);
+        m_renderMaterialTable->setProperty("ratioInitialized", true);
+    });
+    resultTabs->setMinimumHeight(190);
+    root->addWidget(resultTabs);
     connect(back,&QPushButton::clicked,this,[this]{m_pages->setCurrentIndex(WorkflowPageIndex);});connect(m_axesVisibilityButton,&QPushButton::toggled,this,[this](bool visible){toggleAxesVisibility(visible);});connect(rerun,&QPushButton::clicked,this,[this]{simulateWorkflow();});connect(ruler,&QPushButton::clicked,this,[this]{configureMeasurementRuler();});connect(camera,&QPushButton::clicked,m_view,&ProcessView3D::resetCamera);
     connect(m_rulerSelector, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]{ updateRulerVisibilityButton(); updateMeasurementReadout(); });
     connect(m_rulerVisibilityButton,&QPushButton::toggled,this,[this](bool visible){toggleSelectedRulerVisibility(visible);});
     connect(m_pickRulerCenterButton,&QPushButton::clicked,this,[this]{startMeasurementPlacement();});
+    connect(m_renderMaterialTable,&QTableWidget::cellChanged,this,[this]{applyMaterialRendering();});
+    connect(confirmRegion,&QPushButton::clicked,this,[this]{confirmRegionFilter();});
+    connect(m_regionEnabled,&QCheckBox::toggled,this,[this](bool enabled){
+        if (enabled || !m_regionFilter.enabled) return;
+        m_regionFilter.enabled = false;
+        if (m_view) m_view->setRegionFilter(m_regionFilter);
+        statusBar()->showMessage(QStringLiteral("已关闭区域过滤，恢复完整结构"), 3000);
+    });
     m_view->rulerCenterPicked = [this](int index, const QVector3D& centerNm) { setRulerCenterFrom3D(index, centerNm); };
     m_view->rulerPlacementEnded = [this] {
         if (m_pickRulerCenterButton)
@@ -1302,6 +1430,7 @@ QWidget* MainWindow::buildResultsPage()
         statusBar()->clearMessage();
     };
     refreshRulerSelector();
+    refreshRenderControls();
     connect(m_timeline,&QListWidget::currentRowChanged,this,[this](int row){showSnapshot(row);});return page;
 }
 
@@ -2052,6 +2181,82 @@ void MainWindow::toggleAxesVisibility(bool visible)
                                                 : QStringLiteral("XYZ 辅助线：不可见"));
 }
 
+void MainWindow::refreshRenderControls()
+{
+    if (!m_renderMaterialTable) return;
+    m_renderMaterialTable->blockSignals(true);
+    m_renderMaterialTable->setRowCount(0);
+    for (const MaterialDefinition& material : m_simulator.materials()) {
+        const int row = m_renderMaterialTable->rowCount();
+        m_renderMaterialTable->insertRow(row);
+        auto* name = new QTableWidgetItem(material.name);
+        name->setData(Qt::UserRole, material.id);
+        name->setFlags(name->flags() & ~Qt::ItemIsEditable);
+        name->setTextAlignment(Qt::AlignCenter);
+        auto* visible = new QTableWidgetItem;
+        visible->setFlags((visible->flags() | Qt::ItemIsUserCheckable) & ~Qt::ItemIsEditable);
+        visible->setTextAlignment(Qt::AlignCenter);
+        const double opacity = m_materialOpacity.value(material.id, 1.0);
+        visible->setCheckState(opacity > 0.001 ? Qt::Checked : Qt::Unchecked);
+        auto* opacityItem = new QTableWidgetItem(QString::number(qRound(opacity * 100)) + QStringLiteral("%"));
+        opacityItem->setData(Qt::EditRole, qRound(opacity * 100));
+        opacityItem->setTextAlignment(Qt::AlignCenter);
+        m_renderMaterialTable->setItem(row, 0, name);
+        m_renderMaterialTable->setItem(row, 1, visible);
+        m_renderMaterialTable->setItem(row, 2, opacityItem);
+    }
+    m_renderMaterialTable->blockSignals(false);
+    const auto setNm = [](QSpinBox* spin, int voxel) { if (spin) spin->setValue(voxel * 50); };
+    if (m_regionEnabled) m_regionEnabled->setChecked(m_regionFilter.enabled);
+    setNm(m_regionMinX,m_regionFilter.minX);setNm(m_regionMaxX,m_regionFilter.maxX);
+    setNm(m_regionMinY,m_regionFilter.minY);setNm(m_regionMaxY,m_regionFilter.maxY);
+    setNm(m_regionMinZ,m_regionFilter.minZ);setNm(m_regionMaxZ,m_regionFilter.maxZ);
+    applyMaterialRendering();
+    if (m_view) m_view->setRegionFilter(m_regionFilter);
+}
+
+void MainWindow::applyMaterialRendering()
+{
+    if (!m_renderMaterialTable || !m_view) return;
+    m_renderMaterialTable->blockSignals(true);
+    for (int row = 0; row < m_renderMaterialTable->rowCount(); ++row) {
+        const int id = m_renderMaterialTable->item(row, 0)->data(Qt::UserRole).toInt();
+        const bool visible = m_renderMaterialTable->item(row, 1)->checkState() == Qt::Checked;
+        bool ok = false;
+        QString opacityText = m_renderMaterialTable->item(row, 2)->text();
+        opacityText.remove(QLatin1Char('%'));
+        const int percent = opacityText.toInt(&ok);
+        m_materialOpacity[id] = visible ? std::clamp(ok ? percent / 100.0 : 1.0, 0.01, 1.0) : 0.0;
+        if (visible)
+            m_renderMaterialTable->item(row, 2)->setText(QString::number(qRound(m_materialOpacity[id] * 100)) + QStringLiteral("%"));
+    }
+    m_renderMaterialTable->blockSignals(false);
+    m_view->setMaterialRendering(m_materialOpacity);
+}
+
+void MainWindow::confirmRegionFilter()
+{
+    if (!m_view) return;
+    const auto voxel = [](QSpinBox* spin) { return spin ? spin->value() / 50 : 0; };
+    ProcessView3D::RegionFilter region;
+    region.enabled = true;
+    region.minX=voxel(m_regionMinX);region.maxX=voxel(m_regionMaxX);
+    region.minY=voxel(m_regionMinY);region.maxY=voxel(m_regionMaxY);
+    region.minZ=voxel(m_regionMinZ);region.maxZ=voxel(m_regionMaxZ);
+    if (region.enabled && (region.minX > region.maxX || region.minY > region.maxY || region.minZ > region.maxZ)) {
+        showError(QStringLiteral("区域最小坐标不能大于最大坐标。"));
+        return;
+    }
+    m_regionFilter = region;
+    if (m_regionEnabled) {
+        m_regionEnabled->blockSignals(true);
+        m_regionEnabled->setChecked(true);
+        m_regionEnabled->blockSignals(false);
+    }
+    m_view->setRegionFilter(m_regionFilter);
+    statusBar()->showMessage(QStringLiteral("已确认区域：仅渲染 XYZ 范围内结构"), 3000);
+}
+
 void MainWindow::startMeasurementPlacement()
 {
     if (m_measurementRulers.isEmpty()) {
@@ -2215,6 +2420,26 @@ void MainWindow::simulateWorkflow()
 }
 
 void MainWindow::refreshSnapshots(){m_timeline->blockSignals(true);m_timeline->clear();for(int i=0;i<m_simulator.snapshots().size();++i)m_timeline->addItem(QStringLiteral("%1  %2").arg(i+1,2,10,QChar('0')).arg(i<m_lastRunLabels.size()?m_lastRunLabels[i]:m_simulator.snapshots()[i].title));m_timeline->setCurrentRow(m_timeline->count()-1);m_timeline->blockSignals(false);showSnapshot(m_timeline->count()-1);}
-void MainWindow::showSnapshot(int i){if(i<0||i>=m_simulator.snapshots().size())return;const Snapshot& s=m_simulator.snapshots()[i];QString label=i<m_lastRunLabels.size()?m_lastRunLabels[i]:s.title;m_snapshotTitle->setText(QStringLiteral("步骤 %1 · %2").arg(i+1).arg(label));m_snapshotCounter->setText(QStringLiteral("快照 %1 / %2 · 左键旋转 · 滚轮缩放 · 双击复位").arg(i+1).arg(m_simulator.snapshots().size()));m_view->setScene(s,m_simulator.materials());updateMeasurementReadout();updateLegend(s);QString html=QStringLiteral("<p style='color:#B9C9DB'>%1</p><table width='100%' cellpadding='5'>").arg(s.description.toHtmlEscaped());for(auto it=s.metrics.cbegin();it!=s.metrics.cend();++it)html+=QStringLiteral("<tr><td style='color:#7F94AA'>%1</td><td><b>%2</b></td></tr>").arg(it.key().toHtmlEscaped(),it.value().toHtmlEscaped());m_details->setHtml(html+"</table>");}
+void MainWindow::showSnapshot(int i)
+{
+    if(i<0||i>=m_simulator.snapshots().size())return;
+    const Snapshot& s=m_simulator.snapshots()[i];
+    QString label=i<m_lastRunLabels.size()?m_lastRunLabels[i]:s.title;
+    m_snapshotTitle->setText(QStringLiteral("步骤 %1 · %2").arg(i+1).arg(label));
+    m_snapshotCounter->setText(QStringLiteral("快照 %1 / %2 · 左键旋转 · 滚轮缩放 · 双击复位").arg(i+1).arg(m_simulator.snapshots().size()));
+    if (!m_regionFilter.enabled && m_regionFilter.maxX == 0 && m_regionFilter.maxY == 0 && m_regionFilter.maxZ == 0) {
+        m_regionFilter.maxX = std::max(0, s.grid.width() - 1);
+        m_regionFilter.maxY = std::max(0, s.grid.depth() - 1);
+        m_regionFilter.maxZ = std::max(0, s.grid.height() - 1);
+        refreshRenderControls();
+    }
+    m_view->setScene(s,m_simulator.materials());
+    m_view->setMaterialRendering(m_materialOpacity);
+    m_view->setRegionFilter(m_regionFilter);
+    updateMeasurementReadout();updateLegend(s);
+    QString html=QStringLiteral("<p style='color:#B9C9DB'>%1</p><table width='100%' cellpadding='5'>").arg(s.description.toHtmlEscaped());
+    for(auto it=s.metrics.cbegin();it!=s.metrics.cend();++it)html+=QStringLiteral("<tr><td style='color:#7F94AA'>%1</td><td><b>%2</b></td></tr>").arg(it.key().toHtmlEscaped(),it.value().toHtmlEscaped());
+    m_details->setHtml(html+"</table>");
+}
 void MainWindow::updateLegend(const Snapshot& s){clearLayout(m_legendLayout);auto* head=new QLabel(QStringLiteral("材料图例"));head->setStyleSheet("color:#7F94AA;font-weight:700");m_legendLayout->addWidget(head);for(const auto& m:m_simulator.materials()){int count=s.grid.countMaterial(m.id);if(!count)continue;auto* l=new QLabel(QStringLiteral("  %1 · %2").arg(m.name).arg(count));l->setStyleSheet(QStringLiteral("border-left:12px solid %1;padding-left:6px").arg(m.color.name()));m_legendLayout->addWidget(l);}m_legendLayout->addStretch();}
 void MainWindow::showError(const QString& m){QMessageBox::warning(this,QStringLiteral("仿真无法继续"),m);}

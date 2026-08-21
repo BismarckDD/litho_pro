@@ -126,6 +126,20 @@ void ProcessView3D::setAxesVisible(bool visible)
     update();
 }
 
+void ProcessView3D::setMaterialRendering(const QMap<int, double>& opacity)
+{
+    m_materialOpacity = opacity;
+    if (m_glReady) rebuildMesh();
+    update();
+}
+
+void ProcessView3D::setRegionFilter(const RegionFilter& region)
+{
+    m_regionFilter = region;
+    if (m_glReady) rebuildMesh();
+    update();
+}
+
 void ProcessView3D::beginRulerPlacement(int rulerIndex)
 {
     if (rulerIndex < 0 || rulerIndex >= m_measurementRulers.size()) return;
@@ -155,6 +169,8 @@ void ProcessView3D::initializeGL()
     initializeOpenGLFunctions();
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glCullFace(GL_BACK);
     glClearColor(0.045f, 0.061f, 0.083f, 1.0f);
 
@@ -457,7 +473,7 @@ void ProcessView3D::appendFace(QVector<Vertex>& vertices,
                                const std::array<QVector3D, 4>& corners,
                                const QVector3D& normal, const QColor& color) const
 {
-    const QVector4D rgba(color.redF(), color.greenF(), color.blueF(), 1.0f);
+    const QVector4D rgba(color.redF(), color.greenF(), color.blueF(), color.alphaF());
     static constexpr std::array<int, 6> indices{{0, 1, 2, 0, 2, 3}};
     for (const int index : indices) {
         vertices.push_back({corners[index], normal, rgba});
@@ -503,16 +519,25 @@ void ProcessView3D::rebuildMesh()
         { 0, 0,-1, { 0, 0,-1}, {{{0,1,0},{1,1,0},{1,0,0},{0,0,0}}}}
     }};
 
+    const auto voxelVisible = [this, &grid](int x, int y, int z) {
+        if (!grid.isInside(x, y, z)) return false;
+        if (m_regionFilter.enabled && (x < m_regionFilter.minX || x > m_regionFilter.maxX
+            || y < m_regionFilter.minY || y > m_regionFilter.maxY
+            || z < m_regionFilter.minZ || z > m_regionFilter.maxZ)) return false;
+        const int material = grid.materialAt(x, y, z);
+        return material != ProcessSimulator::EmptyMaterial
+            && m_materialOpacity.value(material, 1.0) > 0.001;
+    };
+
     for (int z = 0; z < grid.height(); ++z) {
         for (int y = 0; y < grid.depth(); ++y) {
             for (int x = 0; x < grid.width(); ++x) {
                 const int materialId = grid.materialAt(x, y, z);
-                if (materialId == ProcessSimulator::EmptyMaterial) continue;
-                const QColor color = materialColor(materialId);
+                if (!voxelVisible(x, y, z)) continue;
+                QColor color = materialColor(materialId);
+                color.setAlphaF(std::clamp(m_materialOpacity.value(materialId, 1.0), 0.0, 1.0));
                 for (const FaceDefinition& face : faces) {
-                    const int neighbor = grid.materialAt(x + face.dx, y + face.dy, z + face.dz);
-                    if (grid.isInside(x + face.dx, y + face.dy, z + face.dz)
-                        && neighbor != ProcessSimulator::EmptyMaterial) {
+                    if (voxelVisible(x + face.dx, y + face.dy, z + face.dz)) {
                         continue;
                     }
                     std::array<QVector3D, 4> corners;
