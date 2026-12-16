@@ -4,6 +4,7 @@
 #include <QMap>
 #include <QString>
 #include <QVector>
+#include <QVariantMap>
 
 struct MaterialDefinition {
     int id = 0;
@@ -41,6 +42,22 @@ enum class MaskPattern {
     Cross
 };
 
+// 曝光边缘噪声模型（P1；默认 Spatial 与旧版逐位一致）。
+enum class EdgeNoiseType {
+    Spatial, // 空间相关（按图形特征采样，现状）
+    White    // 逐体素独立白噪声
+};
+
+// 曝光掩膜几何与边缘噪声选项（P1）。全部默认值 = 旧行为。
+struct MaskNoiseOptions {
+    double dimensionalBiasNm = 0.0;  // 尺寸偏差（正值开口变宽）
+    double maskShiftXNm = 0.0;       // 掩膜位移 X（正值图形右移）
+    double maskShiftYNm = 0.0;       // 掩膜位移 Y（正值图形下移）
+    EdgeNoiseType noiseType = EdgeNoiseType::Spatial;
+    double corrLengthNm = 0.0;       // 噪声相关长度；0 = 按图形特征采样（现状）
+    int noiseSeed = 0;               // 随机种子；0 = 默认盐值（现状）
+};
+
 struct StackParameters {
     int substrateMaterialId = 1;
     int targetMaterialId = 2;
@@ -73,6 +90,13 @@ struct ExposureParameters {
     double doseMjCm2 = 25.0;
     double sidewallAngleDegrees = 85.0;
     double edgeRoughnessNm = 25.0;
+    // —— P1：掩膜几何与边缘噪声（默认值 = 旧行为）——
+    double dimensionalBiasNm = 0.0;
+    double maskShiftXNm = 0.0;
+    double maskShiftYNm = 0.0;
+    EdgeNoiseType noiseType = EdgeNoiseType::Spatial;
+    double corrLengthNm = 0.0;
+    int noiseSeed = 0;
 };
 
 struct EtchParameters {
@@ -83,6 +107,8 @@ struct EtchParameters {
     double sidewallAngleDegrees = 82.0;
     double depthNonuniformityPercent = 8.0;
     double sidewallRoughnessNm = 25.0;
+    // —— P1：轮廓变体（false = 锥形侧壁，旧行为）——
+    bool straightProfile = false;
 };
 
 struct DepositionParameters {
@@ -90,10 +116,15 @@ struct DepositionParameters {
     int resistMaterialId = 3;
     int thickness = 2;
     bool stripResistFirst = true;
+    // —— P1：沉积变体（false = 共形沉积，旧行为）——
+    bool planarizingMode = false;
 };
 
 struct PlanarizationParameters {
     int overPolishDepth = 0;
+    // —— P1：停止规则变体（0 = 最低顶面停止，旧行为）——
+    int stopMaterialId = 0;
+    double dishingNm = 0.0;
 };
 
 struct Snapshot {
@@ -118,8 +149,11 @@ public:
     void replaceSnapshots(QVector<Snapshot> snapshots);
 
     bool reset(const StackParameters& parameters, QString* error = nullptr);
+    bool applyProcess(const QString& typeId, const QVariantMap& parameters,
+                      int branchResistMaterialId = 3, QString* error = nullptr);
     bool applyCoat(const CoatParameters& parameters, QString* error = nullptr);
     bool applyExposure(const ExposureParameters& parameters, QString* error = nullptr);
+    bool applyThresholdDevelopment(const QVariantMap& parameters, QString* error = nullptr);
     bool applyLithography(const LithographyParameters& parameters, QString* error = nullptr);
     bool applyEtch(const EtchParameters& parameters, QString* error = nullptr);
     bool applyDeposition(const DepositionParameters& parameters, QString* error = nullptr);
@@ -132,7 +166,8 @@ private:
     [[nodiscard]] bool isProfiledMaskOpen(MaskPattern pattern, int x, int y, int z,
                                           int pitch, int opening, double normalizedHeight,
                                           int resistThickness, double sidewallAngleDegrees,
-                                          double edgeRoughnessNm) const;
+                                          double edgeRoughnessNm,
+                                          const MaskNoiseOptions& noise = {}) const;
     void appendSnapshot(QString title, QString description, VoxelGrid grid,
                         QMap<QString, QString> metrics);
 

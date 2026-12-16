@@ -1,6 +1,7 @@
 #pragma once
 
 #include "measurementruler.h"
+#include "processlibrary.h"
 #include "processmodel.h"
 #include "processview3d.h"
 
@@ -12,6 +13,7 @@ class QCheckBox;
 class QAction;
 class QComboBox;
 class QDoubleSpinBox;
+class QFormLayout;
 class QHBoxLayout;
 class QLabel;
 class QListWidget;
@@ -32,6 +34,23 @@ public:
     void prepareDemoRulers();
 
 private:
+    // schema 驱动的参数编辑器：一个工艺类型对应一页表单。
+    struct ParameterEditor {
+        struct Binding {
+            ParamSchema schema;
+            QWidget* editor = nullptr;
+            QWidget* label = nullptr;
+        };
+        QString typeId;
+        QWidget* page = nullptr;
+        QComboBox* variantCombo = nullptr;
+        QVector<Binding> bindings;
+
+        QVariantMap values() const;
+        void setValues(const QVariantMap& values);
+        void refreshVisibility();
+    };
+
     void buildUi();
     void buildMenus();
     QWidget* buildWelcomePage();
@@ -57,10 +76,14 @@ private:
     bool saveProjectFile(const QString& filePath, QString* error) const;
 
     void addWorkflowStep(WorkflowStepType type);
+    void addWorkflowEntry(const QString& entryId);
     void removeWorkflowStep();
     void loadSelectedNode();
     void saveSelectedNode();
     void openNodeProperties(WorkflowNodeItem* node);
+    ParameterEditor buildParameterEditor(const QString& typeId, QWidget* parent,
+                                         QFormLayout* form);
+    bool editEntryPresets(ProcessEntry& entry, QWidget* parent);
     void simulateWorkflow();
     void invalidateSimulation();
     void refreshWorkflowSequence();
@@ -109,32 +132,9 @@ private:
     WorkflowCanvas* m_workflow = nullptr;
     QHBoxLayout* m_workflowSequenceLayout = nullptr;
     QStackedWidget* m_nodeEditors = nullptr;
-    QMap<int, QString> m_processNames;
-    QSet<int> m_enabledProcessTypes;
-
-    QComboBox* m_baseMaterial = nullptr;
-    QSpinBox* m_baseThickness = nullptr;
-    QComboBox* m_depositMaterial = nullptr;
-    QSpinBox* m_depositThickness = nullptr;
-    QCheckBox* m_depositStrip = nullptr;
-    QComboBox* m_coatMaterial = nullptr;
-    QSpinBox* m_coatThickness = nullptr;
-    QComboBox* m_exposureResist = nullptr;
-    QComboBox* m_source = nullptr;
-    QDoubleSpinBox* m_wavelength = nullptr;
-    QDoubleSpinBox* m_dose = nullptr;
-    QDoubleSpinBox* m_resistSidewallAngle = nullptr;
-    QDoubleSpinBox* m_resistEdgeRoughness = nullptr;
-    QComboBox* m_maskPattern = nullptr;
-    QSpinBox* m_pitch = nullptr;
-    QSpinBox* m_opening = nullptr;
-    QComboBox* m_etchTarget = nullptr;
-    QComboBox* m_etchResist = nullptr;
-    QSpinBox* m_etchDepth = nullptr;
-    QDoubleSpinBox* m_etchSidewallAngle = nullptr;
-    QDoubleSpinBox* m_etchDepthNonuniformity = nullptr;
-    QDoubleSpinBox* m_etchSidewallRoughness = nullptr;
-    QSpinBox* m_planarizationOverPolish = nullptr;
+    ProcessLibrary m_processLibrary;
+    QVector<ParameterEditor> m_editorPages;
+    QHash<QString, int> m_editorPageIndex;
 
     ProcessView3D* m_view = nullptr;
     QLabel* m_measurementLabel = nullptr;

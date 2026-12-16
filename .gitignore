@@ -5,3 +5,6 @@
 *.user.*
 *.docx
 /.workbuddy/
+/.optical-deps/
+/optical/local-runtime.json
+__pycache__/

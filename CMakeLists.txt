@@ -17,6 +17,10 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets)
 add_library(lithocore
     src/measurementruler.cpp
     src/measurementruler.h
+    src/opticalbridge.cpp
+    src/opticalbridge.h
+    src/processlibrary.cpp
+    src/processlibrary.h
     src/processmodel.cpp
     src/processmodel.h
     src/snapshotserialization.cpp
@@ -29,6 +33,8 @@ add_executable(lithopro WIN32
     src/main.cpp
     src/mainwindow.cpp
     src/mainwindow.h
+    src/opticalpreviewdialog.cpp
+    src/opticalpreviewdialog.h
     src/processview3d.cpp
     src/processview3d.h
     src/workflowcanvas.cpp
@@ -41,6 +47,13 @@ target_link_libraries(lithopro PRIVATE
     Qt6::OpenGL
     Qt6::OpenGLWidgets
 )
+
+# Keep the worker beside the application; the optical engine is independently configured.
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/optical")
+configure_file(optical/worker.py "${CMAKE_BINARY_DIR}/optical/worker.py" COPYONLY)
+if(EXISTS "${CMAKE_SOURCE_DIR}/optical/local-runtime.json")
+    configure_file(optical/local-runtime.json "${CMAKE_BINARY_DIR}/optical/local-runtime.json" COPYONLY)
+endif()
 
 if(WIN32)
     target_sources(lithopro PRIVATE windows.rc)
@@ -65,5 +78,20 @@ if(BUILD_TESTING)
     add_executable(lithocore_tests tests/test_processmodel.cpp)
     target_link_libraries(lithocore_tests PRIVATE lithocore Qt6::Test)
     add_test(NAME lithocore_tests COMMAND lithocore_tests)
+
+    add_executable(processlibrary_tests tests/test_processlibrary.cpp)
+    target_link_libraries(processlibrary_tests PRIVATE lithocore Qt6::Test)
+    add_test(NAME processlibrary_tests COMMAND processlibrary_tests)
+
+    add_executable(opticalbridge_tests tests/test_opticalbridge.cpp)
+    target_link_libraries(opticalbridge_tests PRIVATE lithocore Qt6::Test)
+    add_test(NAME opticalbridge_tests COMMAND opticalbridge_tests)
+
+    add_executable(opticalpreview_tests tests/test_opticalpreview.cpp src/opticalpreviewdialog.cpp)
+    target_link_libraries(opticalpreview_tests PRIVATE lithocore Qt6::Test Qt6::Widgets)
+    add_test(NAME opticalpreview_tests COMMAND opticalpreview_tests)
+    set_tests_properties(opticalpreview_tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::QOffscreenIntegrationPlugin>"
+        TIMEOUT 45)
 
 endif()

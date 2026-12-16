@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "opticalpreviewdialog.h"
 #include "processview3d.h"
 #include "snapshotserialization.h"
 #include "workflowcanvas.h"
@@ -49,8 +50,11 @@
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QStandardPaths>
+#include <QStandardItemModel>
 #include <QTableWidget>
 #include <QTabWidget>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
 #include <QTextBrowser>
 #include <QTimer>
 #include <QVariantMap>
@@ -65,6 +69,7 @@ namespace {
 constexpr int WelcomePageIndex = 0;
 constexpr int WorkflowPageIndex = 1;
 constexpr int ResultsPageIndex = 2;
+constexpr int SimulationModelRevision = 3;
 
 QVector<MaterialDefinition> defaultMaterialDefinitions()
 {
@@ -84,11 +89,6 @@ QSpinBox* nmSpin(int value, int maximum = 1000)
     spin->setSuffix(QStringLiteral(" nm"));
     spin->setValue(value);
     return spin;
-}
-
-int voxelsFromNmValue(int value)
-{
-    return std::max(1, qRound(value / ProcessSimulator::VoxelSizeNm));
 }
 
 QPushButton* primaryButton(const QString& text)
@@ -662,14 +662,20 @@ bool MainWindow::saveProjectFile(const QString& filePath, QString* error) const
         WorkflowNodeItem* node = nodes[i];
         const QString id = QStringLiteral("node-%1").arg(i + 1);
         nodeIds.insert(node, id);
-        nodeArray.append(QJsonObject{
+        // v1 兼容：保留 type 整数；typeId/entryId 为可选双写字段。
+        QJsonObject nodeObject{
             {QStringLiteral("id"), id},
             {QStringLiteral("type"), static_cast<int>(node->stepType())},
             {QStringLiteral("title"), node->title()},
             {QStringLiteral("x"), node->scenePos().x()},
             {QStringLiteral("y"), node->scenePos().y()},
             {QStringLiteral("parameters"), QJsonObject::fromVariantMap(node->parameters())}
-        });
+        };
+        if (!node->typeId().isEmpty())
+            nodeObject[QStringLiteral("typeId")] = node->typeId();
+        if (!node->entryId().isEmpty())
+            nodeObject[QStringLiteral("entryId")] = node->entryId();
+        nodeArray.append(nodeObject);
     }
     root[QStringLiteral("nodes")] = nodeArray;
 
@@ -741,6 +747,7 @@ bool MainWindow::saveProjectFile(const QString& filePath, QString* error) const
         if (referencesValid) {
             root[QStringLiteral("simulation")] = QJsonObject{
                 {QStringLiteral("version"), 1},
+                {QStringLiteral("modelRevision"), SimulationModelRevision},
                 {QStringLiteral("voxelSizeNm"), ProcessSimulator::VoxelSizeNm},
                 {QStringLiteral("nodeIds"), simulationNodeIds},
                 {QStringLiteral("labels"), labels},
@@ -868,6 +875,8 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
     struct NodeRecord {
         QString id;
         WorkflowStepType type;
+        QString typeId;
+        QString entryId;
         QString title;
         QVariantMap parameters;
         QPointF position;
@@ -887,7 +896,20 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
             return false;
         }
         const auto type = static_cast<WorkflowStepType>(typeValue);
+        // typeId/entryId 为可选字段；缺失时由 legacy type 反查，保持 v1 可读。
+        QString typeId = object.value(QStringLiteral("typeId")).toString().trimmed();
+        if (typeId.isEmpty())
+            typeId = type == WorkflowStepType::Deposition ? QStringLiteral("deposition")
+                : ProcessLibrary::typeIdForLegacy(typeValue);
+        if (!ProcessLibrary::findType(typeId)
+            || ProcessLibrary::legacyTypeFor(typeId) != typeValue) {
+            if (error) *error = QStringLiteral("工程包含未知或不匹配的工艺类型“%1”。").arg(typeId);
+            return false;
+        }
+        const QString entryId = object.value(QStringLiteral("entryId")).toString().trimmed();
         const QVariantMap parameters = object.value(QStringLiteral("parameters")).toObject().toVariantMap();
+        // 旧工程的单一 planarization 节点按原停止规则归入具体子工艺。
+        typeId = ProcessLibrary::resolveTypeId(typeId, parameters);
         if (type == WorkflowStepType::Substrate) ++substrateCount;
         const int referencedResist = type == WorkflowStepType::Coat
             ? parameters.value("material").toInt()
@@ -898,7 +920,8 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
         }
         nodeIds.insert(id);
         nodeTypes.insert(id, type);
-        nodeRecords.push_back({id, type, object.value(QStringLiteral("title")).toString(),
+        nodeRecords.push_back({id, type, typeId, entryId,
+                               object.value(QStringLiteral("title")).toString(),
                                parameters,
                                QPointF(object.value(QStringLiteral("x")).toDouble(),
                                        object.value(QStringLiteral("y")).toDouble())});
@@ -1008,7 +1031,12 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
                 return false;
             }
         }
-        hasSavedSimulation = true;
+        // 旧版可能保存了替代算法/占位快照；工作流保留，结果必须重新计算。
+        hasSavedSimulation = simulation.value(QStringLiteral("modelRevision")).toInt()
+            == SimulationModelRevision;
+        for (const auto& record : nodeRecords)
+            if (!ProcessLibrary::validateExecution(record.typeId, record.parameters))
+                hasSavedSimulation = false;
     }
 
     int bulkMaterialCount = 0;
@@ -1033,7 +1061,7 @@ bool MainWindow::loadProjectFile(const QString& filePath, QString* error)
     for (const NodeRecord& record : nodeRecords) {
         WorkflowNodeItem* node = m_workflow->addNode(
             record.type, record.title.isEmpty() ? stepName(record.type) : record.title,
-            record.parameters, record.position);
+            record.parameters, record.position, record.typeId, record.entryId);
         loadedNodes.insert(record.id, node);
         if (record.type == WorkflowStepType::Substrate) substrate = node;
     }
@@ -1112,7 +1140,10 @@ QWidget* MainWindow::buildWorkflowPage()
     auto* paletteLayout = new QVBoxLayout(palette);
     m_processPalette = new ProcessPaletteList;
     m_processPalette->setMinimumHeight(310);
-    m_processPalette->processTitle = [this](WorkflowStepType type) { return stepName(type); };
+    m_processPalette->processTitle = [this](const QString& entryId) {
+        const ProcessEntry* entry = m_processLibrary.findEntry(entryId);
+        return entry ? entry->displayName : QString();
+    };
     refreshProcessPalette();
     paletteLayout->addWidget(m_processPalette);
     auto* dragHint = new QLabel(QStringLiteral("拖动工艺方块到工作台；从输出端口拖到下游输入端口建立连接。单击选择，双击设置属性，右击打开操作菜单。"));
@@ -1170,6 +1201,41 @@ QWidget* MainWindow::buildWorkflowPage()
     canvasHeader->addWidget(layoutButton);
     canvasHeader->addSpacing(6);
     canvasHeader->addWidget(simulate);
+    auto* optical = new QPushButton(QStringLiteral("RCWA 光学预览"));
+    optical->setToolTip(QStringLiteral("读取所选曝光节点的线空参数，计算光强并应用到 RCWA 简化显影分支"));
+    canvasHeader->addWidget(optical);
+    connect(optical, &QPushButton::clicked, this, [this] {
+        QVariantMap parameters;
+        auto* node = m_workflow->selectedNode();
+        const bool exposureSelected = node && node->stepType() == WorkflowStepType::Exposure;
+        if (exposureSelected) {
+            parameters = node->parameters();
+            if (parameters.value("pattern", 0).toInt() != 0) {
+                showError(QStringLiteral("当前光学预览仅支持线空图形。请选择线空曝光节点，或取消选择后使用默认参数。"));
+                return;
+            }
+            if (parameters.value("bias", 0).toDouble() != 0
+                || parameters.value("maskShiftX", 0).toDouble() != 0
+                || parameters.value("maskShiftY", 0).toDouble() != 0) {
+                showError(QStringLiteral("当前预览使用居中线空图形，暂不支持节点的尺寸偏差或掩膜位移。请将这些值设为 0 后预览。"));
+                return;
+            }
+        }
+        OpticalPreviewDialog dialog(parameters, this, exposureSelected);
+        if (dialog.exec() == QDialog::Accepted && exposureSelected) {
+            const auto result = dialog.result();
+            const auto opticalParameters = result.value("parameters").toMap();
+            parameters.insert("opticalResult", result);
+            parameters.insert("imaging", "rcwa");
+            parameters.insert("pitch", opticalParameters.value("pitch_nm"));
+            parameters.insert("opening", opticalParameters.value("opening_nm"));
+            parameters.insert("wavelength", opticalParameters.value("wavelength_nm"));
+            if (!parameters.contains("developmentThreshold")) parameters.insert("developmentThreshold", 12.5);
+            node->setParameters(parameters);
+            invalidateSimulation(); loadSelectedNode(); m_workflow->viewport()->update();
+            statusBar()->showMessage(QStringLiteral("已应用 RCWA 光强；双击曝光节点设置剂量和正胶清胶阈值，再开始仿真。"), 8000);
+        }
+    });
     workLayout->addLayout(canvasHeader);
 
     auto* sequenceBox = new QGroupBox(QStringLiteral("当前工作流完整顺序（点击步骤查看晶圆结构）"));
@@ -1197,14 +1263,21 @@ QWidget* MainWindow::buildWorkflowPage()
     m_workflow->workflowChanged = [this] {
         invalidateSimulation();
     };
-    m_processPalette->processReleased = [this](WorkflowStepType type, const QPoint& globalPosition) {
+    m_processPalette->processReleased = [this](const QString& entryId, const QPoint& globalPosition) {
         const QPoint viewportPosition = m_workflow->viewport()->mapFromGlobal(globalPosition);
         if (!m_workflow->viewport()->rect().contains(viewportPosition)) return;
         QPointF position = m_workflow->mapToScene(viewportPosition) - QPointF(92, 50);
         const QRectF bounds = m_workflow->sceneRect();
         position.setX(std::clamp(position.x(), bounds.left() + 12.0, bounds.right() - 196.0));
         position.setY(std::clamp(position.y(), bounds.top() + 12.0, bounds.bottom() - 112.0));
-        m_workflow->addNode(type, stepName(type), defaultParameters(type), position);
+        const ProcessEntry* entry = m_processLibrary.findEntry(entryId);
+        if (!entry) return;
+        const ProcessTypeDefinition* type = ProcessLibrary::findType(entry->typeId);
+        if (!type) return;
+        m_workflow->addNode(static_cast<WorkflowStepType>(type->legacyType),
+                            entry->displayName,
+                            m_processLibrary.effectiveParameters(*entry), position,
+                            entry->typeId, entry->entryId);
     };
     workLayout->addWidget(m_workflow, 1);
     buildNodeEditor();
@@ -1214,7 +1287,8 @@ QWidget* MainWindow::buildWorkflowPage()
     splitter->setSizes({330, 1050});
 
     connect(m_processPalette,&QListWidget::itemDoubleClicked,this,[this](QListWidgetItem* item){
-        addWorkflowStep(static_cast<WorkflowStepType>(item->data(Qt::UserRole).toInt()));
+        const QString entryId = item->data(Qt::UserRole).toString();
+        if (!entryId.isEmpty()) addWorkflowEntry(entryId);
     });
     connect(panButton,&QPushButton::clicked,this,[this]{
         m_workflow->setInteractionMode(CanvasInteractionMode::Pan);
@@ -1231,74 +1305,243 @@ QWidget* MainWindow::buildWorkflowPage()
     return page;
 }
 
+QVariantMap MainWindow::ParameterEditor::values() const
+{
+    QVariantMap map;
+    for (const Binding& binding : bindings) {
+        const QString& key = binding.schema.key;
+        switch (binding.schema.kind) {
+        case ParamKind::Int:
+            map.insert(key, qobject_cast<QSpinBox*>(binding.editor)->value());
+            break;
+        case ParamKind::Double:
+            map.insert(key, qobject_cast<QDoubleSpinBox*>(binding.editor)->value());
+            break;
+        case ParamKind::Bool:
+            map.insert(key, qobject_cast<QCheckBox*>(binding.editor)->isChecked());
+            break;
+        case ParamKind::Enum:
+            map.insert(key, qobject_cast<QComboBox*>(binding.editor)->currentData().toString());
+            break;
+        case ParamKind::MaskPattern:
+        case ParamKind::MaterialRef:
+        case ParamKind::ResistRef:
+            map.insert(key, qobject_cast<QComboBox*>(binding.editor)->currentData().toInt());
+            break;
+        }
+    }
+    return map;
+}
+
+void MainWindow::ParameterEditor::setValues(const QVariantMap& values)
+{
+    for (const Binding& binding : bindings) {
+        const QVariant value = values.value(binding.schema.key, binding.schema.defaultValue);
+        switch (binding.schema.kind) {
+        case ParamKind::Int:
+            qobject_cast<QSpinBox*>(binding.editor)->setValue(value.toInt());
+            break;
+        case ParamKind::Double:
+            qobject_cast<QDoubleSpinBox*>(binding.editor)->setValue(value.toDouble());
+            break;
+        case ParamKind::Bool:
+            qobject_cast<QCheckBox*>(binding.editor)->setChecked(value.toBool());
+            break;
+        case ParamKind::Enum: {
+            auto* combo = qobject_cast<QComboBox*>(binding.editor);
+            const int index = combo->findData(value.toString());
+            if (index >= 0) combo->setCurrentIndex(index);
+            break;
+        }
+        case ParamKind::MaskPattern: {
+            auto* combo = qobject_cast<QComboBox*>(binding.editor);
+            const int index = combo->findData(value.toInt());
+            if (index >= 0) combo->setCurrentIndex(index);
+            break;
+        }
+        case ParamKind::MaterialRef:
+        case ParamKind::ResistRef: {
+            auto* combo = qobject_cast<QComboBox*>(binding.editor);
+            const int index = combo->findData(value.toInt());
+            if (index >= 0) combo->setCurrentIndex(index);
+            break;
+        }
+        }
+    }
+    refreshVisibility();
+}
+
+void MainWindow::ParameterEditor::refreshVisibility()
+{
+    const QVariantMap current = values();
+    for (const Binding& binding : bindings) {
+        const bool visible = ProcessLibrary::variantVisible(binding.schema, current);
+        if (binding.label) binding.label->setVisible(visible);
+        if (binding.editor && binding.schema.kind != ParamKind::Bool)
+            binding.editor->setVisible(visible);
+    }
+}
+
+MainWindow::ParameterEditor MainWindow::buildParameterEditor(const QString& typeId,
+                                                             QWidget* parent,
+                                                             QFormLayout* form)
+{
+    ParameterEditor editor;
+    editor.typeId = typeId;
+    const ProcessTypeDefinition* type = ProcessLibrary::findType(typeId);
+    if (!type) return editor;
+
+    const auto unitSuffix = [](const QString& unit) {
+        if (unit.isEmpty()) return QString();
+        if (unit == QStringLiteral("deg")) return QStringLiteral("°");
+        return QStringLiteral(" ") + unit;
+    };
+
+    for (const ParamSchema& schema : type->params) {
+        ParameterEditor::Binding binding;
+        binding.schema = schema;
+        QWidget* editorWidget = nullptr;
+        switch (schema.kind) {
+        case ParamKind::Int: {
+            auto* spin = new QSpinBox(parent);
+            spin->setRange(static_cast<int>(schema.minValue), static_cast<int>(schema.maxValue));
+            spin->setSingleStep(static_cast<int>(schema.singleStep > 0 ? schema.singleStep : 1));
+            spin->setSuffix(unitSuffix(schema.unit));
+            if (schema.key == QStringLiteral("overPolish"))
+                spin->setSpecialValueText(QStringLiteral("0 nm（不过抛）"));
+            editorWidget = spin;
+            break;
+        }
+        case ParamKind::Double: {
+            auto* spin = new QDoubleSpinBox(parent);
+            spin->setRange(schema.minValue, schema.maxValue);
+            spin->setSingleStep(schema.singleStep > 0 ? schema.singleStep : 1.0);
+            spin->setSuffix(unitSuffix(schema.unit));
+            editorWidget = spin;
+            break;
+        }
+        case ParamKind::Bool: {
+            auto* check = new QCheckBox(schema.label, parent);
+            check->setChecked(schema.defaultValue.toBool());
+            editorWidget = check;
+            break;
+        }
+        case ParamKind::Enum: {
+            auto* combo = new QComboBox(parent);
+            for (int i = 0; i < schema.enumValues.size(); ++i)
+                combo->addItem(schema.enumLabels.value(i, schema.enumValues[i]),
+                               schema.enumValues[i]);
+            if (schema.key == type->variantKey) {
+                auto* model = qobject_cast<QStandardItemModel*>(combo->model());
+                for (const auto& branch : type->branches) {
+                    const int row = combo->findData(branch.value);
+                    if (!branch.live && model && row >= 0) {
+                        model->item(row)->setEnabled(false);
+                        model->item(row)->setToolTip(QStringLiteral("该模型尚未接入求解器"));
+                    }
+                }
+            }
+            const int index = combo->findData(schema.defaultValue.toString());
+            if (index >= 0) combo->setCurrentIndex(index);
+            editorWidget = combo;
+            break;
+        }
+        case ParamKind::MaskPattern: {
+            auto* combo = new QComboBox(parent);
+            for (int i = 0; i < schema.enumValues.size(); ++i)
+                combo->addItem(schema.enumLabels.value(i, schema.enumValues[i]),
+                               schema.enumValues[i].toInt());
+            const int index = combo->findData(schema.defaultValue.toInt());
+            if (index >= 0) combo->setCurrentIndex(index);
+            editorWidget = combo;
+            break;
+        }
+        case ParamKind::MaterialRef:
+        case ParamKind::ResistRef: {
+            auto* combo = new QComboBox(parent);
+            QTableWidget* table = schema.kind == ParamKind::MaterialRef ? m_materialTable
+                                                                       : m_resistTable;
+            if (table) {
+                for (int row = 0; row < table->rowCount(); ++row)
+                    combo->addItem(table->item(row, 1)->text(),
+                                   table->item(row, 0)->text().toInt());
+            }
+            const int index = combo->findData(schema.defaultValue.toInt());
+            if (index >= 0) combo->setCurrentIndex(index);
+            editorWidget = combo;
+            break;
+        }
+        }
+
+        if (schema.kind == ParamKind::Bool) {
+            form->addRow(QString(), editorWidget);
+            binding.editor = editorWidget;
+        } else {
+            auto* label = new QLabel(schema.label, parent);
+            form->addRow(label, editorWidget);
+            binding.label = label;
+            binding.editor = editorWidget;
+        }
+        if (schema.key == type->variantKey) {
+            if (auto* combo = qobject_cast<QComboBox*>(editorWidget))
+                editor.variantCombo = combo;
+        }
+        editor.bindings.push_back(binding);
+    }
+
+    // 曝光光源切换 → 建议波长（保留现有交互）。
+    QComboBox* sourceCombo = nullptr;
+    QDoubleSpinBox* wavelengthSpin = nullptr;
+    for (const auto& binding : editor.bindings) {
+        if (binding.schema.key == QStringLiteral("source"))
+            sourceCombo = qobject_cast<QComboBox*>(binding.editor);
+        if (binding.schema.key == QStringLiteral("wavelength"))
+            wavelengthSpin = qobject_cast<QDoubleSpinBox*>(binding.editor);
+    }
+    if (sourceCombo && wavelengthSpin) {
+        QObject::connect(sourceCombo, &QComboBox::currentTextChanged, parent,
+                         [wavelengthSpin](const QString& source) {
+            const QMap<QString, double> wavelengths{{QStringLiteral("g-line"), 436.0},
+                                                    {QStringLiteral("i-line"), 365.0},
+                                                    {QStringLiteral("KrF"), 248.0},
+                                                    {QStringLiteral("ArF"), 193.0},
+                                                    {QStringLiteral("EUV"), 13.5}};
+            if (wavelengths.contains(source)) wavelengthSpin->setValue(wavelengths.value(source));
+        });
+    }
+    editor.refreshVisibility();
+    return editor;
+}
+
 QWidget* MainWindow::buildNodeEditor()
 {
     m_nodeEditors = new QStackedWidget;
-    QFormLayout* form = nullptr;
+    m_editorPages.clear();
+    m_editorPageIndex.clear();
 
-    QWidget* base = editorPage(QStringLiteral("设置基底材料"),&form);
-    m_baseMaterial = new QComboBox; m_baseThickness = nmSpin(300,800);
-    form->addRow(QStringLiteral("基底材料"),m_baseMaterial); form->addRow(QStringLiteral("基底厚度"),m_baseThickness);
-    m_nodeEditors->addWidget(base);
-
-    QWidget* deposition = editorPage(QStringLiteral("材料沉积"),&form);
-    m_depositMaterial = new QComboBox; m_depositThickness = nmSpin(150,400);
-    m_depositStrip = new QCheckBox(QStringLiteral("沉积前自动去除残余光刻胶")); m_depositStrip->setChecked(true);
-    form->addRow(QStringLiteral("沉积材料"),m_depositMaterial); form->addRow(QStringLiteral("膜厚"),m_depositThickness); form->addRow(QString(),m_depositStrip);
-    m_nodeEditors->addWidget(deposition);
-
-    QWidget* coat = editorPage(QStringLiteral("涂光刻胶"),&form);
-    m_coatMaterial = new QComboBox; m_coatThickness = nmSpin(200,400);
-    form->addRow(QStringLiteral("光刻胶材料"),m_coatMaterial); form->addRow(QStringLiteral("胶厚"),m_coatThickness);
-    m_nodeEditors->addWidget(coat);
-
-    QWidget* exposure = editorPage(QStringLiteral("曝光（光源与掩膜）"),&form);
-    m_exposureResist = new QComboBox; m_source = new QComboBox;
-    m_source->addItems({QStringLiteral("g-line"),QStringLiteral("i-line"),QStringLiteral("KrF"),QStringLiteral("ArF"),QStringLiteral("EUV")});
-    m_source->setCurrentText(QStringLiteral("KrF"));
-    m_wavelength = new QDoubleSpinBox; m_wavelength->setRange(1,1000); m_wavelength->setSuffix(QStringLiteral(" nm")); m_wavelength->setValue(248);
-    m_dose = new QDoubleSpinBox; m_dose->setRange(0.1,1000); m_dose->setSuffix(QStringLiteral(" mJ/cm²")); m_dose->setValue(25);
-    m_resistSidewallAngle = new QDoubleSpinBox; m_resistSidewallAngle->setRange(60,89.5); m_resistSidewallAngle->setSingleStep(0.5); m_resistSidewallAngle->setSuffix(QStringLiteral("°")); m_resistSidewallAngle->setValue(85);
-    m_resistEdgeRoughness = new QDoubleSpinBox; m_resistEdgeRoughness->setRange(0,100); m_resistEdgeRoughness->setSingleStep(5); m_resistEdgeRoughness->setSuffix(QStringLiteral(" nm")); m_resistEdgeRoughness->setValue(25);
-    m_maskPattern = new QComboBox;
-    m_maskPattern->addItem(QStringLiteral("线 / 空阵列"),static_cast<int>(MaskPattern::LineSpace));
-    m_maskPattern->addItem(QStringLiteral("接触孔阵列"),static_cast<int>(MaskPattern::ContactArray));
-    m_maskPattern->addItem(QStringLiteral("十字开口"),static_cast<int>(MaskPattern::Cross));
-    m_pitch=nmSpin(400,800); m_opening=nmSpin(200,750);
-    form->addRow(QStringLiteral("光刻胶"),m_exposureResist); form->addRow(QStringLiteral("光源"),m_source);
-    form->addRow(QStringLiteral("波长"),m_wavelength); form->addRow(QStringLiteral("曝光剂量"),m_dose);
-    form->addRow(QStringLiteral("胶侧壁角"),m_resistSidewallAngle); form->addRow(QStringLiteral("线边粗糙度"),m_resistEdgeRoughness);
-    form->addRow(QStringLiteral("掩膜图形"),m_maskPattern); form->addRow(QStringLiteral("节距"),m_pitch); form->addRow(QStringLiteral("开口"),m_opening);
-    m_nodeEditors->addWidget(exposure);
-
-    QWidget* etch = editorPage(QStringLiteral("刻蚀"),&form);
-    m_etchTarget=new QComboBox; m_etchResist=new QComboBox; m_etchDepth=nmSpin(150,500);
-    m_etchSidewallAngle = new QDoubleSpinBox; m_etchSidewallAngle->setRange(60,89.5); m_etchSidewallAngle->setSingleStep(0.5); m_etchSidewallAngle->setSuffix(QStringLiteral("°")); m_etchSidewallAngle->setValue(82);
-    m_etchDepthNonuniformity = new QDoubleSpinBox; m_etchDepthNonuniformity->setRange(0,30); m_etchDepthNonuniformity->setSingleStep(1); m_etchDepthNonuniformity->setSuffix(QStringLiteral(" %")); m_etchDepthNonuniformity->setValue(8);
-    m_etchSidewallRoughness = new QDoubleSpinBox; m_etchSidewallRoughness->setRange(0,100); m_etchSidewallRoughness->setSingleStep(5); m_etchSidewallRoughness->setSuffix(QStringLiteral(" nm")); m_etchSidewallRoughness->setValue(25);
-    form->addRow(QStringLiteral("目标材料"),m_etchTarget); form->addRow(QStringLiteral("掩膜光刻胶"),m_etchResist); form->addRow(QStringLiteral("刻蚀深度"),m_etchDepth);
-    form->addRow(QStringLiteral("刻蚀侧壁角"),m_etchSidewallAngle); form->addRow(QStringLiteral("深度非均匀性"),m_etchDepthNonuniformity); form->addRow(QStringLiteral("侧壁粗糙度"),m_etchSidewallRoughness);
-    m_nodeEditors->addWidget(etch);
-
-    QWidget* planarization = editorPage(QStringLiteral("平坦化"),&form);
-    m_planarizationOverPolish = new QSpinBox;
-    m_planarizationOverPolish->setRange(0, 500);
-    m_planarizationOverPolish->setSingleStep(50);
-    m_planarizationOverPolish->setSuffix(QStringLiteral(" nm"));
-    m_planarizationOverPolish->setSpecialValueText(QStringLiteral("0 nm（不过抛）"));
-    auto* planarizationHint = new QLabel(
-        QStringLiteral("自动以当前最低顶面为停止面，将高出的材料磨平；过抛深度用于找平后继续均匀去除。"));
-    planarizationHint->setObjectName(QStringLiteral("hint"));
-    planarizationHint->setWordWrap(true);
-    form->addRow(QStringLiteral("过抛深度"), m_planarizationOverPolish);
-    form->addRow(QString(), planarizationHint);
-    m_nodeEditors->addWidget(planarization);
-
-    connect(m_source,&QComboBox::currentTextChanged,this,[this](const QString& source){
-        if(m_loadingNode)return;
-        const QMap<QString,double> wavelengths{{"g-line",436},{"i-line",365},{"KrF",248},{"ArF",193},{"EUV",13.5}};
-        m_wavelength->setValue(wavelengths.value(source,248));
+    QVector<ProcessTypeDefinition> ordered = ProcessLibrary::builtinTypes();
+    std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+        return a.legacyType < b.legacyType;
     });
+    for (const ProcessTypeDefinition& type : ordered) {
+        if (type.isGroup) continue;
+        QFormLayout* form = nullptr;
+        QWidget* page = editorPage(type.defaultName, &form);
+        ParameterEditor editor = buildParameterEditor(type.typeId, page, form);
+        editor.page = page;
+        m_editorPageIndex.insert(type.typeId, static_cast<int>(m_editorPages.size()));
+        m_editorPages.push_back(editor);
+        // 变体切换 → 分支参数显隐（绑定到容器中的副本，避免悬空引用）。
+        const int editorIndex = static_cast<int>(m_editorPages.size()) - 1;
+        if (m_editorPages[editorIndex].variantCombo) {
+            QObject::connect(m_editorPages[editorIndex].variantCombo,
+                             &QComboBox::currentIndexChanged, page,
+                             [this, editorIndex] {
+                                 m_editorPages[editorIndex].refreshVisibility();
+                             });
+        }
+        m_nodeEditors->addWidget(page);
+    }
     return m_nodeEditors;
 }
 
@@ -1308,7 +1551,7 @@ QWidget* MainWindow::buildResultsPage()
     auto* header=new QHBoxLayout; auto* back=new QPushButton(QStringLiteral("← 返回工作流")); header->addWidget(back);
     auto* text=new QVBoxLayout; m_snapshotTitle=new QLabel; m_snapshotTitle->setObjectName(QStringLiteral("snapshotTitle"));
     m_snapshotCounter=new QLabel; m_snapshotCounter->setObjectName(QStringLiteral("snapshotCounter")); text->addWidget(m_snapshotTitle);text->addWidget(m_snapshotCounter);
-    header->addLayout(text);header->addStretch();m_axesVisibilityButton=new QPushButton(QStringLiteral("XYZ 辅助线：可见"));m_axesVisibilityButton->setCheckable(true);m_axesVisibilityButton->setChecked(m_axesVisible);auto* rerun=primaryButton(QStringLiteral("重新仿真"));auto* ruler=new QPushButton(QStringLiteral("设置测量标尺…"));auto* camera=new QPushButton(QStringLiteral("重置视角"));header->addWidget(m_axesVisibilityButton);header->addWidget(rerun);header->addWidget(ruler);header->addWidget(camera);root->addLayout(header);
+    header->addLayout(text);header->addStretch();m_axesVisibilityButton=new QPushButton(QStringLiteral("XYZ 辅助线：可见"));m_axesVisibilityButton->setCheckable(true);m_axesVisibilityButton->setChecked(m_axesVisible);auto* rerun=primaryButton(QStringLiteral("重新仿真"));auto* ruler=new QPushButton(QStringLiteral("设置测量标尺…"));auto* camera=new QPushButton(QStringLiteral("重置视角"));auto* inside=new QPushButton(QStringLiteral("内部视角"));inside->setToolTip(QStringLiteral("把观察焦点移入结构内部；左键旋转，中键或右键拖拽平移，滚轮调整距离，点击重置视角返回"));header->addWidget(m_axesVisibilityButton);header->addWidget(rerun);header->addWidget(ruler);header->addWidget(camera);header->addWidget(inside);root->addLayout(header);
     m_view=new ProcessView3D;m_view->setAxesVisible(m_axesVisible);m_view->setMeasurementRulers(m_measurementRulers);root->addWidget(m_view,1);
     auto* renderBox = new QWidget;
     auto* renderLayout = new QHBoxLayout(renderBox);
@@ -1411,7 +1654,7 @@ QWidget* MainWindow::buildResultsPage()
     });
     resultTabs->setMinimumHeight(190);
     root->addWidget(resultTabs);
-    connect(back,&QPushButton::clicked,this,[this]{m_pages->setCurrentIndex(WorkflowPageIndex);});connect(m_axesVisibilityButton,&QPushButton::toggled,this,[this](bool visible){toggleAxesVisibility(visible);});connect(rerun,&QPushButton::clicked,this,[this]{simulateWorkflow();});connect(ruler,&QPushButton::clicked,this,[this]{configureMeasurementRuler();});connect(camera,&QPushButton::clicked,m_view,&ProcessView3D::resetCamera);
+    connect(back,&QPushButton::clicked,this,[this]{m_pages->setCurrentIndex(WorkflowPageIndex);});connect(m_axesVisibilityButton,&QPushButton::toggled,this,[this](bool visible){toggleAxesVisibility(visible);});connect(rerun,&QPushButton::clicked,this,[this]{simulateWorkflow();});connect(ruler,&QPushButton::clicked,this,[this]{configureMeasurementRuler();});connect(camera,&QPushButton::clicked,m_view,&ProcessView3D::resetCamera);connect(inside,&QPushButton::clicked,this,[this]{m_view->enterInternalView();statusBar()->showMessage(QStringLiteral("已进入内部视角：左键旋转，中键或右键拖拽平移，滚轮调整距离，重置视角返回外部"),6000);});
     connect(m_rulerSelector, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]{ updateRulerVisibilityButton(); updateMeasurementReadout(); });
     connect(m_rulerVisibilityButton,&QPushButton::toggled,this,[this](bool visible){toggleSelectedRulerVisibility(visible);});
     connect(m_pickRulerCenterButton,&QPushButton::clicked,this,[this]{startMeasurementPlacement();});
@@ -1436,123 +1679,346 @@ QWidget* MainWindow::buildResultsPage()
 
 void MainWindow::initializeProcessLibrary()
 {
-    const std::array<std::pair<WorkflowStepType, QString>, 5> defaults{{
-        {WorkflowStepType::Deposition, QStringLiteral("材料沉积")},
-        {WorkflowStepType::Coat, QStringLiteral("涂光刻胶")},
-        {WorkflowStepType::Exposure, QStringLiteral("曝光（光源与掩膜）")},
-        {WorkflowStepType::Etch, QStringLiteral("刻蚀")},
-        {WorkflowStepType::Planarization, QStringLiteral("平坦化")}
-    }};
     QSettings settings;
-    for (const auto& [type, defaultName] : defaults) {
-        const int id = static_cast<int>(type);
-        const QString prefix = QStringLiteral("processLibrary/%1/").arg(id);
-        QString name = settings.value(prefix + QStringLiteral("name"), defaultName).toString().trimmed();
-        if (name.isEmpty()) name = defaultName;
-        m_processNames[id] = name;
-        if (settings.value(prefix + QStringLiteral("enabled"), true).toBool())
-            m_enabledProcessTypes.insert(id);
-    }
-    if (m_enabledProcessTypes.isEmpty()) {
-        for (const auto& [type, name] : defaults) {
-            Q_UNUSED(name)
-            m_enabledProcessTypes.insert(static_cast<int>(type));
-        }
-    }
+    m_processLibrary.load(settings);
+    m_processLibrary.save(settings); // 落盘 v2（保留 v1 键只读兼容）
 }
 
 void MainWindow::refreshProcessPalette()
 {
     if (!m_processPalette) return;
     m_processPalette->clear();
-    const std::array<WorkflowStepType, 5> types{
-        WorkflowStepType::Deposition, WorkflowStepType::Coat, WorkflowStepType::Exposure,
-        WorkflowStepType::Etch, WorkflowStepType::Planarization};
-    for (WorkflowStepType type : types) {
-        const int id = static_cast<int>(type);
-        if (!m_enabledProcessTypes.contains(id)) continue;
-        m_processPalette->addProcess(type, stepName(type));
+    QString lastFamily;
+    for (const ProcessEntry& entry : m_processLibrary.entries()) {
+        if (!entry.enabled) continue;
+        // substrate.setup 自动建首节点，不进调色板（设计 §5.1）。
+        if (entry.typeId == QStringLiteral("substrate.setup")) continue;
+        const ProcessTypeDefinition* type = ProcessLibrary::findType(entry.typeId);
+        if (!type) continue;
+        // 预留项（available=false，如 Implant/Diffusion）只在工艺库配置树中占位，
+        // 未接求解器，不进工作台调色板。
+        if (!type->available) continue;
+        if (type->family != lastFamily) {
+            m_processPalette->addFamilyHeader(type->family);
+            lastFamily = type->family;
+        }
+        m_processPalette->addProcess(entry.entryId,
+                                     static_cast<WorkflowStepType>(type->legacyType),
+                                     entry.displayName);
     }
 }
 
 void MainWindow::configureProcessLibrary()
 {
-    const std::array<WorkflowStepType, 5> types{
-        WorkflowStepType::Deposition, WorkflowStepType::Coat, WorkflowStepType::Exposure,
-        WorkflowStepType::Etch, WorkflowStepType::Planarization};
-    const std::array<QString, 5> defaults{
-        QStringLiteral("材料沉积"), QStringLiteral("涂光刻胶"),
-        QStringLiteral("曝光（光源与掩膜）"), QStringLiteral("刻蚀"),
-        QStringLiteral("平坦化")};
-
     QDialog dialog(this);
     dialog.setWindowTitle(QStringLiteral("配置工艺库"));
-    dialog.resize(560, 440);
+    dialog.resize(760, 520);
     auto* layout = new QVBoxLayout(&dialog);
-    auto* hint = new QLabel(QStringLiteral("启用的工艺会显示在工作台左侧；修改名称只影响之后新建的节点。"));
+    auto* hint = new QLabel(QStringLiteral(
+        "启用的工艺项会显示在工作台左侧；同一工艺类型可有多个预设条目。修改名称只影响之后新建的节点。"));
     hint->setObjectName(QStringLiteral("hint"));
     hint->setWordWrap(true);
     layout->addWidget(hint);
-    auto* table = new QTableWidget(static_cast<int>(types.size()), 2, &dialog);
-    table->setHorizontalHeaderLabels({QStringLiteral("启用"), QStringLiteral("工艺名称")});
-    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-    table->verticalHeader()->hide();
-    for (int row = 0; row < static_cast<int>(types.size()); ++row) {
-        const int id = static_cast<int>(types[row]);
-        auto* enabled = new QTableWidgetItem;
-        enabled->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
-        enabled->setCheckState(m_enabledProcessTypes.contains(id) ? Qt::Checked : Qt::Unchecked);
-        enabled->setTextAlignment(Qt::AlignCenter);
-        table->setItem(row, 0, enabled);
-        table->setItem(row, 1, new QTableWidgetItem(m_processNames.value(id, defaults[row])));
-    }
-    layout->addWidget(table, 1);
+
+    // 树形结构：顶层 = 工艺族（isGroup / family），子节点 = 工艺项条目，
+    // 对齐 Coventor Process Library 的父子树展示。
+    auto* tree = new QTreeWidget(&dialog);
+    tree->setColumnCount(4);
+    tree->setHeaderLabels({QStringLiteral("启用"), QStringLiteral("工艺项名称"),
+                           QStringLiteral("工艺类型"), QStringLiteral("预设参数摘要")});
+    tree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    tree->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    tree->header()->setSectionResizeMode(3, QHeaderView::Stretch);
+    tree->setRootIsDecorated(true);
+    tree->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tree->setSelectionMode(QAbstractItemView::SingleSelection);
+    tree->setEditTriggers(QAbstractItemView::DoubleClicked
+                           | QAbstractItemView::EditKeyPressed);
+
+    QVector<ProcessEntry> draft;
+    // substrate.setup 不进调色板，也不在工艺库配置表中管理（自动建首节点）。
+    for (const ProcessEntry& entry : m_processLibrary.entries())
+        if (entry.typeId != QStringLiteral("substrate.setup")) draft.push_back(entry);
+    const auto presetSummary = [this](const ProcessEntry& entry) {
+        QVariantMap parameters = ProcessLibrary::defaultParametersForType(entry.typeId);
+        for (auto it = entry.presetParameters.constBegin();
+             it != entry.presetParameters.constEnd(); ++it)
+            parameters.insert(it.key(), it.value());
+        QStringList overrides;
+        const ProcessTypeDefinition* type = ProcessLibrary::findType(entry.typeId);
+        if (!type) return QString();
+        for (const ParamSchema& schema : type->params) {
+            if (!entry.presetParameters.contains(schema.key)) continue;
+            if (entry.presetParameters.value(schema.key) == schema.defaultValue) continue;
+            overrides << schema.label;
+        }
+        return overrides.isEmpty() ? QStringLiteral("（全部为默认值）")
+                                   : QStringLiteral("覆盖：%1").arg(overrides.join(QStringLiteral("、")));
+    };
+
+    // 子节点在 UserRole(0) 存草稿行号；族节点存 -1。
+    const int kGroupRow = -1;
+    QMap<QString, QTreeWidgetItem*> groupNodes;
+    const auto fillTree = [&] {
+        tree->clear();
+        groupNodes.clear();
+        for (int row = 0; row < static_cast<int>(draft.size()); ++row) {
+            const ProcessEntry& entry = draft[row];
+            const ProcessTypeDefinition* type = ProcessLibrary::findType(entry.typeId);
+            if (!type) continue;
+            const QString family = type->family;
+            QTreeWidgetItem* group = groupNodes.value(family, nullptr);
+            if (!group) {
+                group = new QTreeWidgetItem(tree);
+                group->setData(0, Qt::UserRole, kGroupRow);
+                group->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+                QFont bold = group->font(1);
+                bold.setBold(true);
+                group->setFont(1, bold);
+                group->setText(1, family);
+                group->setText(2, QStringLiteral("工艺族"));
+                groupNodes.insert(family, group);
+            }
+            auto* item = new QTreeWidgetItem(group);
+            item->setData(0, Qt::UserRole, row);
+            Qt::ItemFlags flags = Qt::ItemIsEnabled | Qt::ItemIsSelectable
+                                  | Qt::ItemIsUserCheckable | Qt::ItemIsEditable;
+            if (!type->available) flags &= ~Qt::ItemIsEnabled; // 预留项：置灰、不可操作
+            item->setFlags(flags);
+            item->setCheckState(0, entry.enabled ? Qt::Checked : Qt::Unchecked);
+            item->setText(1, entry.displayName);
+            item->setText(2, type->available
+                            ? type->defaultName
+                            : type->defaultName + QStringLiteral(" · 预留"));
+            item->setToolTip(2, type->available
+                               ? QString()
+                               : QStringLiteral("求解器尚未接入，仅作分层占位，不能拖入工作台。"));
+            item->setText(3, presetSummary(entry));
+            if (!type->available) {
+                const QColor dim("#8EA4BB");
+                for (int col = 0; col < 4; ++col) item->setForeground(col, dim);
+            }
+            group->setText(3, QStringLiteral("%1 个工艺项").arg(group->childCount()));
+        }
+        tree->expandAll();
+    };
+    const auto childRowOf = [&](QTreeWidgetItem* item) -> int {
+        if (!item) return kGroupRow;
+        bool ok = false;
+        const int row = item->data(0, Qt::UserRole).toInt(&ok);
+        return (ok && row >= 0 && row < static_cast<int>(draft.size())) ? row : kGroupRow;
+    };
+    const auto selectDraftRow = [&](int row) {
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            QTreeWidgetItem* group = tree->topLevelItem(i);
+            for (int c = 0; c < group->childCount(); ++c) {
+                QTreeWidgetItem* item = group->child(c);
+                if (childRowOf(item) == row) {
+                    tree->setCurrentItem(item);
+                    return;
+                }
+            }
+        }
+    };
+    fillTree();
+
     auto* buttons = new QDialogButtonBox(
         QDialogButtonBox::RestoreDefaults | QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto* newButton = buttons->addButton(QStringLiteral("新建工艺项…"),
+                                         QDialogButtonBox::ActionRole);
+    auto* copyButton = buttons->addButton(QStringLiteral("复制选中"),
+                                          QDialogButtonBox::ActionRole);
+    auto* presetButton = buttons->addButton(QStringLiteral("编辑预设…"),
+                                            QDialogButtonBox::ActionRole);
+    auto* deleteButton = buttons->addButton(QStringLiteral("删除选中"),
+                                            QDialogButtonBox::ActionRole);
+    layout->addWidget(tree, 1);
     layout->addWidget(buttons);
-    connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked,
-            &dialog, [table, &defaults] {
-        for (int row = 0; row < static_cast<int>(defaults.size()); ++row) {
-            table->item(row, 0)->setCheckState(Qt::Checked);
-            table->item(row, 1)->setText(defaults[row]);
+
+    const auto selectedRow = [&] { return childRowOf(tree->currentItem()); };
+    const auto draftEntryIds = [&draft] {
+        QSet<QString> ids;
+        for (const ProcessEntry& entry : draft) ids.insert(entry.entryId);
+        return ids;
+    };
+    const auto syncDraftFromTree = [&] {
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            QTreeWidgetItem* group = tree->topLevelItem(i);
+            for (int c = 0; c < group->childCount(); ++c) {
+                QTreeWidgetItem* item = group->child(c);
+                const int row = childRowOf(item);
+                if (row < 0) continue;
+                draft[row].enabled = item->checkState(0) == Qt::Checked;
+                const QString name = item->text(1).trimmed();
+                if (!name.isEmpty()) draft[row].displayName = name;
+            }
+        }
+    };
+
+    connect(newButton, &QPushButton::clicked, &dialog, [&] {
+        QDialog picker(&dialog);
+        picker.setWindowTitle(QStringLiteral("新建工艺项"));
+        auto* pickerLayout = new QVBoxLayout(&picker);
+        auto* form = new QFormLayout;
+        auto* typeCombo = new QComboBox;
+        for (const ProcessTypeDefinition& type : ProcessLibrary::builtinTypes()) {
+            // substrate.setup 自动建首节点；父工艺只组织层级；预留项未接求解器，
+            // 均不可直接实例化。
+            if (type.typeId == QStringLiteral("substrate.setup") || type.isGroup
+                || !type.available) continue;
+            const QString label = QStringLiteral("%1 / %2").arg(type.family, type.defaultName);
+            typeCombo->addItem(label, type.typeId);
+        }
+        form->addRow(QStringLiteral("工艺类型"), typeCombo);
+        pickerLayout->addLayout(form);
+        auto* pickerButtons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        pickerLayout->addWidget(pickerButtons);
+        connect(pickerButtons, &QDialogButtonBox::rejected, &picker, &QDialog::reject);
+        connect(pickerButtons, &QDialogButtonBox::accepted, &picker, &QDialog::accept);
+        if (picker.exec() != QDialog::Accepted) return;
+        syncDraftFromTree();
+        ProcessEntry entry = m_processLibrary.makeEntryFromType(
+            typeCombo->currentData().toString(), draftEntryIds());
+        if (editEntryPresets(entry, &dialog)) {
+            draft.push_back(entry);
+            fillTree();
+            selectDraftRow(static_cast<int>(draft.size()) - 1);
         }
     });
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, [this, table, &dialog, &types] {
-        QSet<int> enabledTypes;
-        QMap<int, QString> names;
-        for (int row = 0; row < static_cast<int>(types.size()); ++row) {
-            const QString name = table->item(row, 1)->text().trimmed();
-            if (name.isEmpty()) {
-                QMessageBox::warning(&dialog, QStringLiteral("工艺库"),
-                                     QStringLiteral("工艺名称不能为空。"));
-                return;
-            }
-            const int id = static_cast<int>(types[row]);
-            names[id] = name;
-            if (table->item(row, 0)->checkState() == Qt::Checked) enabledTypes.insert(id);
-        }
-        if (enabledTypes.isEmpty()) {
-            QMessageBox::warning(&dialog, QStringLiteral("工艺库"),
-                                 QStringLiteral("至少需要启用一种工艺。"));
+    connect(copyButton, &QPushButton::clicked, &dialog, [&] {
+        const int row = selectedRow();
+        if (row < 0 || row >= static_cast<int>(draft.size())) return;
+        syncDraftFromTree();
+        ProcessEntry copy = draft[row];
+        copy.builtin = false;
+        copy.displayName += QStringLiteral(" 副本");
+        copy.entryId = m_processLibrary.makeEntryFromType(copy.typeId, draftEntryIds()).entryId;
+        draft.push_back(copy);
+        fillTree();
+        selectDraftRow(static_cast<int>(draft.size()) - 1);
+    });
+    connect(presetButton, &QPushButton::clicked, &dialog, [&] {
+        const int row = selectedRow();
+        if (row < 0 || row >= static_cast<int>(draft.size())) return;
+        syncDraftFromTree();
+        if (editEntryPresets(draft[row], &dialog)) fillTree();
+    });
+    connect(deleteButton, &QPushButton::clicked, &dialog, [&] {
+        const int row = selectedRow();
+        if (row < 0 || row >= static_cast<int>(draft.size())) return;
+        if (draft[row].builtin) {
+            QMessageBox::information(&dialog, QStringLiteral("工艺库"),
+                                     QStringLiteral("内置工艺项只能停用，不能删除。"));
             return;
         }
-        m_processNames = names;
-        m_enabledProcessTypes = enabledTypes;
-        QSettings settings;
-        for (WorkflowStepType type : types) {
-            const int id = static_cast<int>(type);
-            const QString prefix = QStringLiteral("processLibrary/%1/").arg(id);
-            settings.setValue(prefix + QStringLiteral("name"), m_processNames.value(id));
-            settings.setValue(prefix + QStringLiteral("enabled"),
-                              m_enabledProcessTypes.contains(id));
+        draft.removeAt(row);
+        fillTree();
+    });
+    connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked,
+            &dialog, [&] {
+        draft.clear();
+        for (const ProcessTypeDefinition& type : ProcessLibrary::builtinTypes()) {
+            // substrate.setup 不在配置表中管理；父工艺不生成工艺项。
+            if (type.typeId == QStringLiteral("substrate.setup") || type.isGroup) continue;
+            ProcessEntry entry;
+            entry.entryId = type.typeId;
+            entry.typeId = type.typeId;
+            entry.displayName = type.defaultName;
+            entry.enabled = true;
+            entry.builtin = true;
+            draft.push_back(entry);
         }
+        fillTree();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        syncDraftFromTree();
+        for (const ProcessEntry& entry : draft) {
+            if (entry.displayName.trimmed().isEmpty()) {
+                QMessageBox::warning(&dialog, QStringLiteral("工艺库"),
+                                     QStringLiteral("工艺项名称不能为空。"));
+                return;
+            }
+        }
+        bool anyEnabled = false;
+        for (const ProcessEntry& entry : draft) anyEnabled = anyEnabled || entry.enabled;
+        if (!anyEnabled) {
+            QMessageBox::warning(&dialog, QStringLiteral("工艺库"),
+                                 QStringLiteral("至少需要启用一个工艺项。"));
+            return;
+        }
+        // substrate.setup 不在配置表中管理，保存时保留库中已有条目（自动建首节点依赖它）。
+        QVector<ProcessEntry> merged = draft;
+        bool hasSubstrate = false;
+        for (const ProcessEntry& entry : m_processLibrary.entries()) {
+            if (entry.typeId == QStringLiteral("substrate.setup")) {
+                merged.push_back(entry);
+                hasSubstrate = true;
+            }
+        }
+        if (!hasSubstrate) {
+            ProcessEntry substrate = m_processLibrary.makeEntryFromType(
+                QStringLiteral("substrate.setup"));
+            substrate.entryId = QStringLiteral("substrate.setup");
+            substrate.displayName = QStringLiteral("设置基底材料");
+            substrate.builtin = true;
+            merged.push_back(substrate);
+        }
+        QString libraryError;
+        if (!m_processLibrary.setEntries(merged, &libraryError)) {
+            QMessageBox::warning(&dialog, QStringLiteral("工艺库"), libraryError);
+            return;
+        }
+        QSettings settings;
+        m_processLibrary.save(settings);
         refreshProcessPalette();
         dialog.accept();
         statusBar()->showMessage(QStringLiteral("工艺库配置已更新"), 3000);
     });
     dialog.exec();
+}
+
+bool MainWindow::editEntryPresets(ProcessEntry& entry, QWidget* parent)
+{
+    const ProcessTypeDefinition* type = ProcessLibrary::findType(entry.typeId);
+    if (!type) return false;
+
+    QDialog dialog(parent);
+    dialog.setWindowTitle(QStringLiteral("编辑预设参数 · %1").arg(entry.displayName));
+    dialog.resize(520, 560);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* form = new QFormLayout;
+    ParameterEditor editor = buildParameterEditor(entry.typeId, &dialog, form);
+    QVariantMap values = ProcessLibrary::defaultParametersForType(entry.typeId);
+    for (auto it = entry.presetParameters.constBegin();
+         it != entry.presetParameters.constEnd(); ++it)
+        values.insert(it.key(), it.value());
+    editor.setValues(values);
+    if (editor.variantCombo) {
+        QObject::connect(editor.variantCombo, &QComboBox::currentIndexChanged, &dialog,
+                         [&editor] { editor.refreshVisibility(); });
+    }
+    layout->addLayout(form, 1);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel
+                                         | QDialogButtonBox::RestoreDefaults);
+    layout->addWidget(buttons);
+    connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked,
+            &dialog, [&editor] {
+        editor.setValues(ProcessLibrary::defaultParametersForType(editor.typeId));
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    if (dialog.exec() != QDialog::Accepted) return false;
+
+    const QVariantMap defaults = ProcessLibrary::defaultParametersForType(entry.typeId);
+    const QVariantMap current = editor.values();
+    entry.presetParameters.clear();
+    for (auto it = current.constBegin(); it != current.constEnd(); ++it) {
+        if (it.value() != defaults.value(it.key()))
+            entry.presetParameters.insert(it.key(), it.value());
+    }
+    return true;
 }
 
 void MainWindow::configureMaterialLibrary(bool resistLibrary)
@@ -1726,8 +2192,11 @@ QVector<MaterialDefinition> MainWindow::readMaterials(QString* error) const
 
 void MainWindow::refreshMaterialCombos()
 {
-    const auto refreshCombo = [](QComboBox* combo, QTableWidget* table, int preferredId) {
+    // schema 驱动编辑器：刷新所有 MaterialRef/ResistRef 下拉框的条目。
+    const auto refreshRefCombo = [](QComboBox* combo, QTableWidget* table, int preferredId) {
+        if (!combo || !table) return;
         const int oldId = combo->count() ? combo->currentData().toInt() : 0;
+        combo->blockSignals(true);
         combo->clear();
         for (int row = 0; row < table->rowCount(); ++row) {
             combo->addItem(table->item(row, 1)->text(),
@@ -1736,71 +2205,56 @@ void MainWindow::refreshMaterialCombos()
         int index = combo->findData(oldId);
         if (index < 0) index = combo->findData(preferredId);
         combo->setCurrentIndex(index >= 0 ? index : 0);
+        combo->blockSignals(false);
     };
-    refreshCombo(m_baseMaterial, m_materialTable, 1);
-    refreshCombo(m_depositMaterial, m_materialTable, 2);
-    refreshCombo(m_etchTarget, m_materialTable, 2);
-    refreshCombo(m_coatMaterial, m_resistTable, 3);
-    refreshCombo(m_exposureResist, m_resistTable, 3);
-    refreshCombo(m_etchResist, m_resistTable, 3);
+    for (ParameterEditor& editor : m_editorPages) {
+        for (auto& binding : editor.bindings) {
+            auto* combo = qobject_cast<QComboBox*>(binding.editor);
+            if (!combo) continue;
+            if (binding.schema.kind == ParamKind::MaterialRef) {
+                const int preferred = binding.schema.defaultValue.toInt();
+                refreshRefCombo(combo, m_materialTable, preferred);
+            } else if (binding.schema.kind == ParamKind::ResistRef) {
+                const int preferred = binding.schema.defaultValue.toInt();
+                refreshRefCombo(combo, m_resistTable, preferred);
+            }
+        }
+    }
 }
 
 QString MainWindow::stepName(WorkflowStepType type) const
 {
-    switch (type) {
-    case WorkflowStepType::Substrate: return QStringLiteral("设置基底材料");
-    case WorkflowStepType::Deposition:
-        return m_processNames.value(static_cast<int>(type), QStringLiteral("材料沉积"));
-    case WorkflowStepType::Coat:
-        return m_processNames.value(static_cast<int>(type), QStringLiteral("涂光刻胶"));
-    case WorkflowStepType::Exposure:
-        return m_processNames.value(static_cast<int>(type), QStringLiteral("曝光（光源与掩膜）"));
-    case WorkflowStepType::Etch:
-        return m_processNames.value(static_cast<int>(type), QStringLiteral("刻蚀"));
-    case WorkflowStepType::Planarization:
-        return m_processNames.value(static_cast<int>(type), QStringLiteral("平坦化"));
-    }
-    return {};
+    const QString typeId = ProcessLibrary::typeIdForLegacy(static_cast<int>(type));
+    const ProcessEntry* entry = m_processLibrary.findEntry(typeId);
+    if (entry) return entry->displayName;
+    const ProcessTypeDefinition* definition = ProcessLibrary::findType(typeId);
+    return definition ? definition->defaultName : QString();
 }
 
 QVariantMap MainWindow::defaultParameters(WorkflowStepType type) const
 {
-    QVariantMap parameters;
-    if (type == WorkflowStepType::Substrate) {
-        parameters["material"] = 1;
-        parameters["thickness"] = 300;
-    } else if (type == WorkflowStepType::Deposition) {
-        parameters["material"] = 2;
-        parameters["thickness"] = 150;
-        parameters["strip"] = true;
-    } else if (type == WorkflowStepType::Coat) {
-        parameters["material"] = 3;
-        parameters["thickness"] = 200;
-    } else if (type == WorkflowStepType::Exposure) {
-        parameters["resist"] = 3;
-        parameters["source"] = "KrF";
-        parameters["wavelength"] = 248.0;
-        parameters["dose"] = 25.0;
-        parameters["sidewallAngle"] = 85.0;
-        parameters["edgeRoughness"] = 25.0;
-        parameters["pattern"] = 0;
-        parameters["pitch"] = 400;
-        parameters["opening"] = 200;
-    } else if (type == WorkflowStepType::Etch) {
-        parameters["target"] = 2;
-        parameters["resist"] = 3;
-        parameters["depth"] = 150;
-        parameters["sidewallAngle"] = 82.0;
-        parameters["depthNonuniformity"] = 8.0;
-        parameters["sidewallRoughness"] = 25.0;
-    } else if (type == WorkflowStepType::Planarization) {
-        parameters["overPolish"] = 0;
-    }
-    return parameters;
+    const QString typeId = ProcessLibrary::typeIdForLegacy(static_cast<int>(type));
+    const ProcessEntry* entry = m_processLibrary.findEntry(typeId);
+    if (entry) return m_processLibrary.effectiveParameters(*entry);
+    return ProcessLibrary::defaultParametersForType(typeId);
 }
+
 void MainWindow::addWorkflowStep(WorkflowStepType type)
 {
-    m_workflow->addNode(type, stepName(type), defaultParameters(type));
+    addWorkflowEntry(ProcessLibrary::typeIdForLegacy(static_cast<int>(type)));
+}
+
+void MainWindow::addWorkflowEntry(const QString& entryId)
+{
+    const ProcessEntry* entry = m_processLibrary.findEntry(entryId);
+    if (!entry) return;
+    const ProcessTypeDefinition* type = ProcessLibrary::findType(entry->typeId);
+    if (!type || type->isGroup || !type->available || !entry->enabled) return;
+    auto* node = m_workflow->addNode(
+        static_cast<WorkflowStepType>(type->legacyType), entry->displayName,
+        m_processLibrary.effectiveParameters(*entry), QPointF(),
+        entry->typeId, entry->entryId);
+    Q_UNUSED(node)
 }
 
 void MainWindow::removeWorkflowStep()
@@ -1814,42 +2268,13 @@ void MainWindow::loadSelectedNode()
     auto* item = m_workflow->selectedNode();
     if (!item) return;
     m_loadingNode = true;
-    const auto type = item->stepType();
-    const QVariantMap parameters = item->parameters();
-    m_nodeEditors->setCurrentIndex(static_cast<int>(type));
-    auto setMaterial = [](QComboBox* combo, int id) {
-        const int index = combo->findData(id);
-        if (index >= 0) combo->setCurrentIndex(index);
-    };
-    if (type == WorkflowStepType::Substrate) {
-        setMaterial(m_baseMaterial, parameters["material"].toInt());
-        m_baseThickness->setValue(parameters["thickness"].toInt());
-    } else if (type == WorkflowStepType::Deposition) {
-        setMaterial(m_depositMaterial, parameters["material"].toInt());
-        m_depositThickness->setValue(parameters["thickness"].toInt());
-        m_depositStrip->setChecked(parameters["strip"].toBool());
-    } else if (type == WorkflowStepType::Coat) {
-        setMaterial(m_coatMaterial, parameters["material"].toInt());
-        m_coatThickness->setValue(parameters["thickness"].toInt());
-    } else if (type == WorkflowStepType::Exposure) {
-        setMaterial(m_exposureResist, parameters["resist"].toInt());
-        m_source->setCurrentText(parameters["source"].toString());
-        m_wavelength->setValue(parameters["wavelength"].toDouble());
-        m_dose->setValue(parameters["dose"].toDouble());
-        m_resistSidewallAngle->setValue(parameters.value("sidewallAngle", 85.0).toDouble());
-        m_resistEdgeRoughness->setValue(parameters.value("edgeRoughness", 25.0).toDouble());
-        m_maskPattern->setCurrentIndex(m_maskPattern->findData(parameters["pattern"]));
-        m_pitch->setValue(parameters["pitch"].toInt());
-        m_opening->setValue(parameters["opening"].toInt());
-    } else if (type == WorkflowStepType::Etch) {
-        setMaterial(m_etchTarget, parameters["target"].toInt());
-        setMaterial(m_etchResist, parameters["resist"].toInt());
-        m_etchDepth->setValue(parameters["depth"].toInt());
-        m_etchSidewallAngle->setValue(parameters.value("sidewallAngle", 82.0).toDouble());
-        m_etchDepthNonuniformity->setValue(parameters.value("depthNonuniformity", 8.0).toDouble());
-        m_etchSidewallRoughness->setValue(parameters.value("sidewallRoughness", 25.0).toDouble());
-    } else if (type == WorkflowStepType::Planarization) {
-        m_planarizationOverPolish->setValue(parameters["overPolish"].toInt());
+    QString typeId = item->typeId();
+    if (typeId.isEmpty())
+        typeId = ProcessLibrary::typeIdForLegacy(static_cast<int>(item->stepType()));
+    const int pageIndex = m_editorPageIndex.value(typeId, -1);
+    if (pageIndex >= 0 && pageIndex < m_editorPages.size()) {
+        m_nodeEditors->setCurrentIndex(pageIndex);
+        m_editorPages[pageIndex].setValues(item->parameters());
     }
     m_loadingNode = false;
 }
@@ -1859,38 +2284,16 @@ void MainWindow::saveSelectedNode()
     if (m_loadingNode) return;
     auto* item = m_workflow->selectedNode();
     if (!item) return;
-    const auto type = item->stepType();
-    QVariantMap parameters;
-    if (type == WorkflowStepType::Substrate) {
-        parameters["material"] = selectedMaterialId(m_baseMaterial);
-        parameters["thickness"] = m_baseThickness->value();
-    } else if (type == WorkflowStepType::Deposition) {
-        parameters["material"] = selectedMaterialId(m_depositMaterial);
-        parameters["thickness"] = m_depositThickness->value();
-        parameters["strip"] = m_depositStrip->isChecked();
-    } else if (type == WorkflowStepType::Coat) {
-        parameters["material"] = selectedMaterialId(m_coatMaterial);
-        parameters["thickness"] = m_coatThickness->value();
-    } else if (type == WorkflowStepType::Exposure) {
-        parameters["resist"] = selectedMaterialId(m_exposureResist);
-        parameters["source"] = m_source->currentText();
-        parameters["wavelength"] = m_wavelength->value();
-        parameters["dose"] = m_dose->value();
-        parameters["sidewallAngle"] = m_resistSidewallAngle->value();
-        parameters["edgeRoughness"] = m_resistEdgeRoughness->value();
-        parameters["pattern"] = m_maskPattern->currentData();
-        parameters["pitch"] = m_pitch->value();
-        parameters["opening"] = m_opening->value();
-    } else if (type == WorkflowStepType::Etch) {
-        parameters["target"] = selectedMaterialId(m_etchTarget);
-        parameters["resist"] = selectedMaterialId(m_etchResist);
-        parameters["depth"] = m_etchDepth->value();
-        parameters["sidewallAngle"] = m_etchSidewallAngle->value();
-        parameters["depthNonuniformity"] = m_etchDepthNonuniformity->value();
-        parameters["sidewallRoughness"] = m_etchSidewallRoughness->value();
-    } else if (type == WorkflowStepType::Planarization) {
-        parameters["overPolish"] = m_planarizationOverPolish->value();
-    }
+    QString typeId = item->typeId();
+    if (typeId.isEmpty())
+        typeId = ProcessLibrary::typeIdForLegacy(static_cast<int>(item->stepType()));
+    const int pageIndex = m_editorPageIndex.value(typeId, -1);
+    if (pageIndex < 0 || pageIndex >= m_editorPages.size()) return;
+    // Keep computed optical data and provenance when editing schema fields.
+    // Geometry/wavelength consistency is checked again at execution.
+    QVariantMap parameters = item->parameters();
+    const auto edited = m_editorPages[pageIndex].values();
+    for (auto it = edited.cbegin(); it != edited.cend(); ++it) parameters.insert(it.key(), it.value());
     if (item->parameters() != parameters) {
         item->setParameters(parameters);
         invalidateSimulation();
@@ -1916,6 +2319,7 @@ void MainWindow::openNodeProperties(WorkflowNodeItem* node)
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     if (dialog.exec() == QDialog::Accepted) saveSelectedNode();
 
     layout->removeWidget(m_nodeEditors);
@@ -2331,16 +2735,23 @@ void MainWindow::simulateWorkflow()
     m_simulator.setMaterials(materials);
     const auto workflowNodes = m_workflow->topologicalOrder(&error);
     if (workflowNodes.isEmpty()) { showError(error); return; }
+    // 在改变仿真状态前检查整个工作流，兼容旧工程但禁止静默算法替代。
+    for (WorkflowNodeItem* node : workflowNodes) {
+        const QString id = node->typeId().isEmpty()
+            ? ProcessLibrary::typeIdForLegacy(static_cast<int>(node->stepType()))
+            : node->typeId();
+        if (!ProcessLibrary::validateExecution(id, node->parameters(), &error)) {
+            showError(QStringLiteral("步骤“%1”：%2").arg(node->title(), error));
+            return;
+        }
+    }
     m_lastRunLabels.clear();
     for (WorkflowNodeItem* node : workflowNodes) {
         m_lastRunLabels << node->title();
     }
 
     const QVariantMap base = workflowNodes.first()->parameters();
-    const int substrate = base["material"].toInt();
-    const int fallback = materials.first().id == substrate ? materials.last().id : materials.first().id;
-    if (!m_simulator.reset({substrate, fallback,
-                            voxelsFromNmValue(base["thickness"].toInt()), 0}, &error)) {
+    if (!m_simulator.applyProcess(QStringLiteral("substrate.setup"), base, 3, &error)) {
         showError(error);
         return;
     }
@@ -2370,38 +2781,10 @@ void MainWindow::simulateWorkflow()
         ProcessSimulator worker;
         worker.setMaterials(materials);
         worker.startFromSnapshot(outputs.value(parent));
-        bool succeeded = false;
-        if (type == WorkflowStepType::Deposition) {
-            succeeded = worker.applyDeposition(
-                {parameters["material"].toInt(), resistForBranch(item),
-                 voxelsFromNmValue(parameters["thickness"].toInt()),
-                 parameters["strip"].toBool()}, &error);
-        } else if (type == WorkflowStepType::Coat) {
-            succeeded = worker.applyCoat(
-                {parameters["material"].toInt(),
-                 voxelsFromNmValue(parameters["thickness"].toInt())}, &error);
-        } else if (type == WorkflowStepType::Exposure) {
-            succeeded = worker.applyExposure(
-                {parameters["resist"].toInt(),
-                 static_cast<MaskPattern>(parameters["pattern"].toInt()),
-                 voxelsFromNmValue(parameters["pitch"].toInt()),
-                 voxelsFromNmValue(parameters["opening"].toInt()),
-                 parameters["source"].toString(), parameters["wavelength"].toDouble(),
-                 parameters["dose"].toDouble(),
-                 parameters.value("sidewallAngle", 85.0).toDouble(),
-                 parameters.value("edgeRoughness", 25.0).toDouble()}, &error);
-        } else if (type == WorkflowStepType::Etch) {
-            succeeded = worker.applyEtch(
-                {parameters["target"].toInt(), parameters["resist"].toInt(),
-                 voxelsFromNmValue(parameters["depth"].toInt()), 1,
-                 parameters.value("sidewallAngle", 82.0).toDouble(),
-                 parameters.value("depthNonuniformity", 8.0).toDouble(),
-                 parameters.value("sidewallRoughness", 25.0).toDouble()}, &error);
-        } else if (type == WorkflowStepType::Planarization) {
-            const int overPolishVoxels = qRound(
-                parameters["overPolish"].toInt() / ProcessSimulator::VoxelSizeNm);
-            succeeded = worker.applyPlanarization({overPolishVoxels}, &error);
-        }
+        QString typeId = item->typeId();
+        if (typeId.isEmpty())
+            typeId = ProcessLibrary::typeIdForLegacy(static_cast<int>(type));
+        const bool succeeded = worker.applyProcess(typeId, parameters, resistForBranch(item), &error);
         if (!succeeded) {
             showError(QStringLiteral("步骤 %1“%2”失败：\n%3")
                           .arg(i + 1).arg(item->title(), error));

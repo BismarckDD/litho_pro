@@ -12,6 +12,7 @@
 #include <QMap>
 #include <QPoint>
 #include <QVector>
+#include <QVector3D>
 
 #include <array>
 #include <functional>
@@ -42,6 +43,8 @@ public:
     std::function<void(int, const QVector3D&)> rulerCenterPicked;
     std::function<void()> rulerPlacementEnded;
     void resetCamera();
+    // 把观察焦点移到结构几何中心并缩短轨道半径，使相机进入结构体内部。
+    void enterInternalView();
 
 protected:
     void initializeGL() override;
@@ -61,6 +64,8 @@ private:
     };
 
     [[nodiscard]] QColor materialColor(int materialId) const;
+    // 渲染与拾取共用同一套矩阵，避免改相机后点选错位。
+    [[nodiscard]] QMatrix4x4 computeMvp(QMatrix4x4* viewOut = nullptr) const;
     void rebuildMesh();
     void appendFace(QVector<Vertex>& vertices, const std::array<QVector3D, 4>& corners,
                     const QVector3D& normal, const QColor& color) const;
@@ -82,6 +87,7 @@ private:
     float m_yaw = -38.0f;
     float m_pitch = -58.0f;
     float m_distance = 4.8f;
+    QVector3D m_target;              // 轨道焦点；默认原点，保持旧版视角不变
     int m_placementRulerIndex = -1;
     QWidget* m_axesOverlay = nullptr;
     QMatrix4x4 m_axesMvp;

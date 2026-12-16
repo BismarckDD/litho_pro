@@ -1,4 +1,8 @@
 #include "processmodel.h"
+#include "processlibrary.h"
+#include "opticalbridge.h"
+#include <QJsonDocument>
+#include <cmath>
 
 #include <QQueue>
 #include <QtMath>
@@ -137,6 +141,59 @@ bool ProcessSimulator::materialExists(int materialId) const
         [materialId](const MaterialDefinition& material) { return material.id == materialId; });
 }
 
+bool ProcessSimulator::applyProcess(const QString& typeId, const QVariantMap& parameters,
+                                    int branchResistMaterialId, QString* error)
+{
+    if (!ProcessLibrary::validateExecution(typeId, parameters, error)) return false;
+    const QString id = ProcessLibrary::resolveTypeId(typeId, parameters);
+    QVariantMap p = ProcessLibrary::defaultParametersForType(id);
+    for (auto it = parameters.cbegin(); it != parameters.cend(); ++it)
+        p.insert(it.key(), it.value());
+    const auto voxels = [](const QVariant& value) {
+        return qRound(value.toDouble() / VoxelSizeNm);
+    };
+    if (id == QStringLiteral("substrate.setup")) {
+        int fallback = p.value("material").toInt();
+        for (const auto& material : m_materials)
+            if (material.id != fallback) { fallback = material.id; break; }
+        return reset({p.value("material").toInt(), fallback,
+                      voxels(p.value("thickness")), 0}, error);
+    }
+    if (id == QStringLiteral("deposition.conformal") || id == QStringLiteral("deposition.planar"))
+        return applyDeposition({p.value("material").toInt(), branchResistMaterialId,
+                                voxels(p.value("thickness")), p.value("strip").toBool(),
+                                id == QStringLiteral("deposition.planar")}, error);
+    if (id == QStringLiteral("coat"))
+        return applyCoat({p.value("material").toInt(), voxels(p.value("thickness"))}, error);
+    if (id == QStringLiteral("exposure") && p.value("imaging").toString() == "rcwa")
+        return applyThresholdDevelopment(p, error);
+    if (id == QStringLiteral("exposure"))
+        return applyExposure({p.value("resist").toInt(),
+            static_cast<MaskPattern>(p.value("pattern").toInt()),
+            voxels(p.value("pitch")), voxels(p.value("opening")),
+            p.value("source").toString(), p.value("wavelength").toDouble(),
+            p.value("dose").toDouble(), p.value("sidewallAngle").toDouble(),
+            p.value("edgeRoughness").toDouble(), p.value("bias").toDouble(),
+            p.value("maskShiftX").toDouble(), p.value("maskShiftY").toDouble(),
+            p.value("noiseType").toString() == QStringLiteral("white")
+                ? EdgeNoiseType::White : EdgeNoiseType::Spatial,
+            p.value("corrLength").toDouble(), p.value("noiseSeed").toInt()}, error);
+    if (id == QStringLiteral("etch.basic") || id == QStringLiteral("etch.straight")
+        || id == QStringLiteral("etch.taper"))
+        return applyEtch({p.value("target").toInt(), p.value("resist").toInt(),
+            voxels(p.value("depth")), p.value("resistLoss").toInt(),
+            p.value("sidewallAngle").toDouble(), p.value("depthNonuniformity").toDouble(),
+            p.value("sidewallRoughness").toDouble(),
+            id == QStringLiteral("etch.straight") || (id == QStringLiteral("etch.basic")
+                && p.value("profile").toString() == QStringLiteral("straight"))}, error);
+    if (id == QStringLiteral("planarization.reference") || id == QStringLiteral("planarization.stopping"))
+        return applyPlanarization({voxels(p.value("overPolish")),
+            id == QStringLiteral("planarization.stopping") ? p.value("stopMaterial").toInt() : 0,
+            p.value("dishing").toDouble()}, error);
+    if (error) *error = QStringLiteral("工艺“%1”没有对应的执行入口。").arg(id);
+    return false;
+}
+
 void ProcessSimulator::appendSnapshot(QString title, QString description, VoxelGrid grid,
                                       QMap<QString, QString> metrics)
 {
@@ -211,7 +268,8 @@ bool ProcessSimulator::isMaskOpen(MaskPattern pattern, int x, int y, int pitch, 
 bool ProcessSimulator::isProfiledMaskOpen(MaskPattern pattern, int x, int y, int z,
                                           int pitch, int opening, double normalizedHeight,
                                           int resistThickness, double sidewallAngleDegrees,
-                                          double edgeRoughnessNm) const
+                                          double edgeRoughnessNm,
+                                          const MaskNoiseOptions& noise) const
 {
     const double angleFromVertical = qDegreesToRadians(90.0 - sidewallAngleDegrees);
     const double taperVoxels = std::max(0.0, normalizedHeight)
@@ -220,20 +278,45 @@ bool ProcessSimulator::isProfiledMaskOpen(MaskPattern pattern, int x, int y, int
 
     const int featureX = pattern == MaskPattern::LineSpace ? 0 : x / std::max(2, pitch);
     const int featureY = pattern == MaskPattern::LineSpace ? y : y / std::max(2, pitch);
-    const int expansion = stochasticRound(taperVoxels, featureX, featureY, z, 0xA341316Cu);
-    const int widthNoise = stochasticRound(
-        spatialSignedNoise(featureX, featureY, z, 0xC8013EA4u) * roughnessVoxels,
-        featureX, featureY, z, 0xAD90777Du);
-    const int shiftX = stochasticRound(
-        spatialSignedNoise(featureX, featureY, z, 0x7E95761Eu) * roughnessVoxels,
-        featureX, featureY, z, 0x4CF5AD43u);
-    const int shiftY = pattern == MaskPattern::LineSpace ? 0 : stochasticRound(
-        spatialSignedNoise(featureX, featureY, z, 0xB54CDA56u) * roughnessVoxels,
-        featureX, featureY, z, 0x19E3779Bu);
 
-    const int profiledOpening = std::clamp(opening + 2 * expansion + widthNoise,
+    // P1 噪声采样坐标：默认（Spatial + corrLength==0）与旧实现逐位一致。
+    int nx = featureX;
+    int ny = featureY;
+    int nz = z;
+    if (noise.noiseType == EdgeNoiseType::White) {
+        nx = x;
+        ny = y;
+        nz = z;
+    }
+    if (noise.corrLengthNm > 0.0) {
+        const int corrVoxels = std::max(1, qRound(noise.corrLengthNm / VoxelSizeNm));
+        ny /= corrVoxels;
+        nz /= corrVoxels;
+    }
+    // P1 噪声种子：seed==0 时 seedSalt==0，盐值不变（旧行为）。
+    const quint32 seedSalt = static_cast<quint32>(noise.noiseSeed) * 0x9E3779B9u;
+    const auto salt = [seedSalt](quint32 base) { return base ^ seedSalt; };
+
+    const int expansion = stochasticRound(taperVoxels, nx, ny, nz, salt(0xA341316Cu));
+    const int widthNoise = stochasticRound(
+        spatialSignedNoise(nx, ny, nz, salt(0xC8013EA4u)) * roughnessVoxels,
+        nx, ny, nz, salt(0xAD90777Du));
+    const int shiftX = stochasticRound(
+        spatialSignedNoise(nx, ny, nz, salt(0x7E95761Eu)) * roughnessVoxels,
+        nx, ny, nz, salt(0x4CF5AD43u));
+    const int shiftY = pattern == MaskPattern::LineSpace ? 0 : stochasticRound(
+        spatialSignedNoise(nx, ny, nz, salt(0xB54CDA56u)) * roughnessVoxels,
+        nx, ny, nz, salt(0x19E3779Bu));
+
+    // P1 尺寸偏差与掩膜位移：默认 0 → 开口与采样位置不变。
+    const int biasVoxels = qRound(noise.dimensionalBiasNm / VoxelSizeNm);
+    const int maskShiftXVoxels = qRound(noise.maskShiftXNm / VoxelSizeNm);
+    const int maskShiftYVoxels = qRound(noise.maskShiftYNm / VoxelSizeNm);
+
+    const int profiledOpening = std::clamp(opening + biasVoxels + 2 * expansion + widthNoise,
                                            1, std::max(1, pitch - 1));
-    return isMaskOpen(pattern, x + shiftX, y + shiftY, pitch, profiledOpening);
+    return isMaskOpen(pattern, x + shiftX - maskShiftXVoxels, y + shiftY - maskShiftYVoxels,
+                      pitch, profiledOpening);
 }
 
 bool ProcessSimulator::applyCoat(const CoatParameters& parameters, QString* error)
@@ -270,6 +353,69 @@ bool ProcessSimulator::applyCoat(const CoatParameters& parameters, QString* erro
     return true;
 }
 
+bool ProcessSimulator::applyThresholdDevelopment(const QVariantMap& p, QString* error)
+{
+    const auto fail = [error](const QString& message) { if (error) *error = message; return false; };
+    if (m_snapshots.isEmpty()) return fail(QStringLiteral("请先涂覆光刻胶。"));
+    const int resist = p.value("resist", 3).toInt();
+    const double dose = p.value("dose", 25.).toDouble();
+    const double threshold = p.value("developmentThreshold", 12.5).toDouble();
+    if (!materialExists(resist) || !std::isfinite(dose) || dose <= 0
+        || !std::isfinite(threshold) || threshold <= 0)
+        return fail(QStringLiteral("简化显影需要有效光刻胶、正的有限曝光剂量和清胶阈值。"));
+    if (p.value("pattern", 0).toInt() != 0 || p.value("bias", 0).toDouble() != 0
+        || p.value("maskShiftX", 0).toDouble() != 0 || p.value("maskShiftY", 0).toDouble() != 0)
+        return fail(QStringLiteral("RCWA 简化显影目前仅支持无偏差、无位移的居中线空图形。"));
+    const auto result = QJsonObject::fromVariantMap(p.value("opticalResult").toMap());
+    OpticalImage image; QString parseError;
+    if (!OpticalImage::fromJson(QJsonDocument(result).toJson(), &image, &parseError))
+        return fail(QStringLiteral("请选中曝光节点，通过“RCWA 光学预览”计算并应用光强。%1").arg(parseError));
+    if (result.value("model").toString() != "single_point_unpolarized_dry_zero_defocus"
+        || image.parameters.value("pattern").toString() != "line_space")
+        return fail(QStringLiteral("简化显影只接受单点非偏振干式零离焦线空光强。"));
+    for (const auto& pair : {qMakePair(QString("pitch"), QString("pitch_nm")),
+                             qMakePair(QString("opening"), QString("opening_nm")),
+                             qMakePair(QString("wavelength"), QString("wavelength_nm"))}) {
+        const double expected = p.value(pair.first).toDouble();
+        const double actual = image.parameters.value(pair.second).toDouble(-1);
+        if (!std::isfinite(expected) || expected <= 0 || !std::isfinite(actual)
+            || std::abs(expected-actual) > 1e-8*expected)
+            return fail(QStringLiteral("曝光的节距、开口或波长已改变，请重新计算并应用 RCWA 光强。"));
+    }
+    VoxelGrid grid = currentSnapshot().grid;
+    int exposed = 0, removed = 0, resistColumns = 0;
+    for (int y = 0; y < grid.depth(); ++y) {
+        for (int x = 0; x < grid.width(); ++x) {
+            int top = grid.topOccupiedZ(x, y);
+            if (top < 0 || grid.materialAt(x,y,top) != resist) continue;
+            ++resistColumns;
+            const double wx = (x+.5-grid.width()/2.)*VoxelSizeNm;
+            const double wy = (y+.5-grid.depth()/2.)*VoxelSizeNm;
+            if (dose*image.samplePeriodic(wx,wy) < threshold) continue;
+            ++exposed;
+            // Positive-tone, all-or-none clearing of surface-connected resist.
+            // No depth absorption, sidewall prescription or chemical kinetics.
+            while (top >= 0 && grid.materialAt(x,y,top) == resist) {
+                grid.setMaterial(x,y,top--,EmptyMaterial); ++removed;
+            }
+        }
+    }
+    if (!resistColumns) return fail(QStringLiteral("没有表面可达的光刻胶可显影。"));
+    appendSnapshot(QStringLiteral("RCWA 光学 + 简化阈值显影"),
+        QStringLiteral("正胶简化模型：周期双线性采样晶圆面光强，在体素中心计算 剂量×I/I₀；"
+                       "达到阈值的列整柱清除表面连续光刻胶。未计算胶内吸收、PEB、化学或显影动力学；形貌分辨率为 50 nm。"),
+        std::move(grid), {{QStringLiteral("成像模型"), QStringLiteral("RCWA + 正胶阈值显影（简化）")},
+            {QStringLiteral("曝光剂量"), QString::number(dose)+" mJ/cm²"},
+            {QStringLiteral("清胶阈值"), QString::number(threshold)+" mJ/cm²"},
+            {QStringLiteral("清胶列数"), QString::number(exposed)},
+            {QStringLiteral("显影移除体素"), QString::number(removed)},
+            {QStringLiteral("光强对比度"), QString::number(image.contrast)},
+            {QStringLiteral("光学参数"), QString::fromUtf8(QJsonDocument(image.parameters).toJson(QJsonDocument::Compact))},
+            {QStringLiteral("引擎版本"), result.value("engine_version").toString()},
+            {QStringLiteral("引擎修订"), result.value("engine_revision").toString()}});
+    return true;
+}
+
 bool ProcessSimulator::applyExposure(const ExposureParameters& parameters, QString* error)
 {
     if (m_snapshots.isEmpty() || !materialExists(parameters.resistMaterialId)) {
@@ -286,6 +432,13 @@ bool ProcessSimulator::applyExposure(const ExposureParameters& parameters, QStri
     }
 
     VoxelGrid grid = currentSnapshot().grid;
+    MaskNoiseOptions noise;
+    noise.dimensionalBiasNm = parameters.dimensionalBiasNm;
+    noise.maskShiftXNm = parameters.maskShiftXNm;
+    noise.maskShiftYNm = parameters.maskShiftYNm;
+    noise.noiseType = parameters.noiseType;
+    noise.corrLengthNm = parameters.corrLengthNm;
+    noise.noiseSeed = parameters.noiseSeed;
     int removed = 0;
     int openColumns = 0;
     for (int y = 0; y < grid.depth(); ++y) {
@@ -308,7 +461,7 @@ bool ProcessSimulator::applyExposure(const ExposureParameters& parameters, QStri
                 if (isProfiledMaskOpen(parameters.pattern, x, y, z,
                         parameters.pitch, parameters.opening, normalizedHeight,
                         resistThickness, parameters.sidewallAngleDegrees,
-                        parameters.edgeRoughnessNm)) {
+                        parameters.edgeRoughnessNm, noise)) {
                     grid.setMaterial(x, y, z, EmptyMaterial);
                     ++removed;
                     openedColumn = true;
@@ -451,7 +604,8 @@ bool ProcessSimulator::applyEtch(const EtchParameters& parameters, QString* erro
         }
     }
 
-    const double lateralRecessionPerLayer = qTan(
+    // P1 轮廓变体：straightProfile=true 时侧壁垂直（无横向收缩），旧行为为锥形。
+    const double lateralRecessionPerLayer = parameters.straightProfile ? 0.0 : qTan(
         qDegreesToRadians(90.0 - parameters.sidewallAngleDegrees));
     const double roughnessVoxels = parameters.sidewallRoughnessNm / VoxelSizeNm;
     const double nonuniformity = parameters.depthNonuniformityPercent / 100.0;
@@ -518,10 +672,17 @@ bool ProcessSimulator::applyEtch(const EtchParameters& parameters, QString* erro
 
     appendSnapshot(
         QStringLiteral("S2 · 选择性刻蚀"),
-        QStringLiteral("带统计扰动的方向性刻蚀：侧壁按设定角度逐层收缩，并叠加空间相关的深度非均匀性与侧壁粗糙度。"),
+        parameters.straightProfile
+            ? QStringLiteral("带统计扰动的方向性刻蚀：直壁轮廓逐层垂直去除，无横向收缩，"
+                             "并叠加空间相关的深度非均匀性与侧壁粗糙度。")
+            : QStringLiteral("带统计扰动的方向性刻蚀：侧壁按设定角度逐层收缩，"
+                             "并叠加空间相关的深度非均匀性与侧壁粗糙度。"),
         std::move(grid),
         {{QStringLiteral("目标刻蚀深度"), thicknessText(parameters.depth)},
-         {QStringLiteral("刻蚀侧壁角"), QStringLiteral("%1°").arg(parameters.sidewallAngleDegrees, 0, 'f', 1)},
+         {QStringLiteral("刻蚀侧壁角"),
+          parameters.straightProfile
+              ? QStringLiteral("直壁 (90°)")
+              : QStringLiteral("%1°").arg(parameters.sidewallAngleDegrees, 0, 'f', 1)},
          {QStringLiteral("深度非均匀性"), QStringLiteral("%1%").arg(parameters.depthNonuniformityPercent, 0, 'f', 1)},
          {QStringLiteral("侧壁粗糙度"), QStringLiteral("%1 nm").arg(parameters.sidewallRoughnessNm, 0, 'f', 1)},
          {QStringLiteral("实际深度范围"), QStringLiteral("%1 – %2").arg(thicknessText(shallowestEtch), thicknessText(deepestEtch))},
@@ -559,6 +720,54 @@ bool ProcessSimulator::applyDeposition(const DepositionParameters& parameters, Q
                 }
             }
         }
+    }
+
+    // P1 沉积变体：planarizingMode=true 时先填平沟槽再均匀增厚（平坦化沉积）；
+    // 旧行为为共形沉积（所有暴露表面逐层包覆）。
+    if (parameters.planarizingMode) {
+        int globalMaxTop = -1;
+        for (int y = 0; y < grid.depth(); ++y) {
+            for (int x = 0; x < grid.width(); ++x) {
+                globalMaxTop = std::max(globalMaxTop, grid.topOccupiedZ(x, y));
+            }
+        }
+        if (globalMaxTop < 0) {
+            if (error) *error = QStringLiteral("没有可沉积的表面。");
+            return false;
+        }
+        const int targetTop = globalMaxTop + parameters.thickness;
+        if (targetTop >= grid.height()) {
+            if (error) *error = QStringLiteral("平坦化沉积超出仿真域，请减小膜厚。");
+            return false;
+        }
+        int depositedVoxels = 0;
+        int filledColumns = 0;
+        for (int y = 0; y < grid.depth(); ++y) {
+            for (int x = 0; x < grid.width(); ++x) {
+                const int top = grid.topOccupiedZ(x, y);
+                if (top < 0) continue;
+                bool filled = false;
+                for (int z = top + 1; z <= targetTop; ++z) {
+                    if (grid.materialAt(x, y, z) == EmptyMaterial) {
+                        grid.setMaterial(x, y, z, parameters.filmMaterialId);
+                        ++depositedVoxels;
+                        filled = true;
+                    }
+                }
+                if (filled) ++filledColumns;
+            }
+        }
+        appendSnapshot(
+            QStringLiteral("S3 · 平坦化沉积"),
+            QStringLiteral("先以新膜填平表面沟槽，再整体均匀增厚；"
+                           "与共形沉积不同，侧壁与内角不单独包覆，最终顶面接近平面。"),
+            std::move(grid),
+            {{QStringLiteral("名义沉积厚度"), thicknessText(parameters.thickness)},
+             {QStringLiteral("新增膜体素"), QString::number(depositedVoxels)},
+             {QStringLiteral("去胶体素"), QString::number(strippedVoxels)},
+             {QStringLiteral("沉积模式"), QStringLiteral("填平增厚（planarizing）")},
+             {QStringLiteral("覆盖列"), QString::number(filledColumns)}});
+        return true;
     }
 
     static constexpr std::array<std::array<int, 3>, 6> neighbors{{
@@ -656,10 +865,36 @@ bool ProcessSimulator::applyPlanarization(const PlanarizationParameters& paramet
         if (error) *error = QStringLiteral("过抛深度不能小于 0。");
         return false;
     }
+    if (parameters.dishingNm < 0.0) {
+        if (error) *error = QStringLiteral("碟形凹陷深度不能小于 0。");
+        return false;
+    }
+    if (parameters.stopMaterialId != 0 && !materialExists(parameters.stopMaterialId)) {
+        if (error) *error = QStringLiteral("停止层材料不存在。");
+        return false;
+    }
 
     VoxelGrid grid = currentSnapshot().grid;
     int minimumTop = grid.height();
     int maximumTop = -1;
+    // P1 停止规则：stopMaterialId!=0 时以该材料顶面为停止面（每列取其顶面中最低者）。
+    int stopPlane = -1;
+    if (parameters.stopMaterialId != 0) {
+        for (int y = 0; y < grid.depth(); ++y) {
+            for (int x = 0; x < grid.width(); ++x) {
+                for (int z = grid.height() - 1; z >= 0; --z) {
+                    if (grid.materialAt(x, y, z) == parameters.stopMaterialId) {
+                        stopPlane = stopPlane < 0 ? z : std::min(stopPlane, z);
+                        break;
+                    }
+                }
+            }
+        }
+        if (stopPlane < 0) {
+            if (error) *error = QStringLiteral("当前结构中未找到指定的停止层材料。");
+            return false;
+        }
+    }
     for (int y = 0; y < grid.depth(); ++y) {
         for (int x = 0; x < grid.width(); ++x) {
             const int top = grid.topOccupiedZ(x, y);
@@ -672,16 +907,29 @@ bool ProcessSimulator::applyPlanarization(const PlanarizationParameters& paramet
         }
     }
 
-    const int targetTop = minimumTop - parameters.overPolishDepth;
-    if (targetTop < 0) {
-        if (error) *error = QStringLiteral("过抛深度超过当前最薄材料列的高度。");
-        return false;
-    }
+    // P1 碟形凹陷：在停止面基础上叠加径向抛物凹陷（中心最深），默认 0 = 旧行为。
+    const double dishingVoxels = parameters.dishingNm / VoxelSizeNm;
+    const int basePlane = parameters.stopMaterialId != 0 ? stopPlane : minimumTop;
+    int targetTopGlobal = basePlane - parameters.overPolishDepth;
 
     int removedVoxels = 0;
-    for (int z = targetTop + 1; z < grid.height(); ++z) {
-        for (int y = 0; y < grid.depth(); ++y) {
-            for (int x = 0; x < grid.width(); ++x) {
+    for (int y = 0; y < grid.depth(); ++y) {
+        for (int x = 0; x < grid.width(); ++x) {
+            int columnTarget = targetTopGlobal;
+            if (dishingVoxels > 0.0) {
+                const double nx = (grid.width() <= 1) ? 0.0
+                    : (2.0 * x / (grid.width() - 1) - 1.0);
+                const double ny = (grid.depth() <= 1) ? 0.0
+                    : (2.0 * y / (grid.depth() - 1) - 1.0);
+                const double radial = std::min(1.0, qSqrt(nx * nx + ny * ny));
+                const double dish = dishingVoxels * (1.0 - radial * radial);
+                columnTarget -= stochasticRound(dish, x, y, 0, 0x27D4EB2Fu);
+            }
+            if (columnTarget < 0) {
+                if (error) *error = QStringLiteral("过抛或凹陷深度超过当前最薄材料列的高度。");
+                return false;
+            }
+            for (int z = columnTarget + 1; z < grid.height(); ++z) {
                 if (grid.materialAt(x, y, z) == EmptyMaterial) continue;
                 grid.setMaterial(x, y, z, EmptyMaterial);
                 ++removedVoxels;
@@ -689,14 +937,33 @@ bool ProcessSimulator::applyPlanarization(const PlanarizationParameters& paramet
         }
     }
 
-    appendSnapshot(
-        QStringLiteral("平坦化"),
-        QStringLiteral("Mock CMP：以处理前的最低顶面为停止面，磨除所有高出材料；可选过抛会在找平后继续均匀向下去除。"),
-        std::move(grid),
-        {{QStringLiteral("处理前表面高差"), thicknessText(maximumTop - minimumTop)},
-         {QStringLiteral("过抛深度"), thicknessText(parameters.overPolishDepth)},
-         {QStringLiteral("目标表面高度"), thicknessText(targetTop + 1)},
-         {QStringLiteral("移除材料体素"), QString::number(removedVoxels)},
-         {QStringLiteral("处理后表面高差"), thicknessText(0)}});
+    // 处理后表面高差（凹陷存在时不再恒为 0）。
+    int finalMin = grid.height();
+    int finalMax = -1;
+    for (int y = 0; y < grid.depth(); ++y) {
+        for (int x = 0; x < grid.width(); ++x) {
+            const int top = grid.topOccupiedZ(x, y);
+            finalMin = std::min(finalMin, top);
+            finalMax = std::max(finalMax, top);
+        }
+    }
+
+    QMap<QString, QString> metrics{
+        {QStringLiteral("处理前表面高差"), thicknessText(maximumTop - minimumTop)},
+        {QStringLiteral("过抛深度"), thicknessText(parameters.overPolishDepth)},
+        {QStringLiteral("目标表面高度"), thicknessText(targetTopGlobal + 1)},
+        {QStringLiteral("移除材料体素"), QString::number(removedVoxels)},
+        {QStringLiteral("处理后表面高差"), thicknessText(finalMax - finalMin)}};
+    if (parameters.dishingNm > 0.0) {
+        metrics.insert(QStringLiteral("碟形凹陷"),
+                       QStringLiteral("%1 nm").arg(parameters.dishingNm, 0, 'f', 0));
+    }
+    appendSnapshot(QStringLiteral("平坦化"),
+                   parameters.dishingNm > 0.0
+                       ? QStringLiteral("Mock CMP：以停止面为基准磨除高出材料，"
+                                        "并叠加径向碟形凹陷（中心最深）。")
+                       : QStringLiteral("Mock CMP：以处理前的最低顶面为停止面，磨除所有高出材料；"
+                                        "可选过抛会在找平后继续均匀向下去除。"),
+                   std::move(grid), std::move(metrics));
     return true;
 }

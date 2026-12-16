@@ -54,6 +54,8 @@
 - 节点从条目创建时继承预设参数，之后与条目解耦（现状：从类型创建取 `defaultParameters()`，行为一致）；
 - 类型表是代码资产，条目表是用户配置——**WHY**：类型 schema 随求解器演进必须与代码同步，条目是使用习惯应可持久化、可恢复默认。
 
+【设计】ProcessType 支持**父工艺 / 子工艺**两级结构：`isGroup=true` 的父工艺只负责组织层级，不生成工艺项或节点；具体子工艺通过 `parentTypeId` 归属父工艺，各自持有独立参数 schema。参数集和停止机制不同的模型（如平坦化 Reference / Stopping）应拆为子工艺，不再用同一节点内的变体下拉框混合表达；`variantKey` 仅保留给同一工艺内部共享大部分参数的轻量分支。
+
 ## 4. 参数三层结构（映射 §3 到 litho_pro）
 
 | 层 | vlib | litho_pro 设计 | 承载 |
@@ -69,16 +71,21 @@
 
 ## 5. 工艺族与工艺类型清单（当前范围）
 
-按 §4 同构关系把现有 6 个类型归族。ID 为稳定字符串（工程 JSON 用），legacy 枚举用于兼容。
+按 §4 同构关系把现有 6 个 legacy 工作流步骤归族；平坦化进一步拆为一个父工艺和两个具体子工艺。ID 为稳定字符串（工程 JSON 用），legacy 枚举用于兼容。
 
 | 族 | 类型 ID | legacy 枚举 | 求解器绑定 | 变体键（分支） | 备注 |
 |----|---------|------------|-----------|---------------|------|
 | 晶圆设置 | `substrate.setup` | `Substrate` | `reset()` | — | 自动建首节点，**不进调色板**（保持现状） |
-| 增厚/生长 | `deposition` | `Deposition` | `applyDeposition()` | `mode`: `conformal`(默认) / `planarizing`(预留) | 对应 `Deposit`；`strip` 保留（vlib 无直接对应，流程语义见 §7.1） |
-| 增厚/生长 | `coat` | `Coat` | `applyCoat()` | — | 语义 = 光刻胶的平面化沉积（§7.1 已对齐 vlib `Deposit.type=planarizing`） |
-| 光刻/图形 | `exposure` | `Exposure` | `applyExposure()` | `imaging`: `mockTemplate`(默认) / `rcwa`(预留) | 对应 `ExposeMaterial` 的 `mask`+`lithography` 子树 |
-| 刻蚀 | `etch` | `Etch` | `applyEtch()` | `profile`: `straight` / `taper`(默认) | 对应 `Etch`；taper 分支挂侧壁角 |
-| 平坦化 | `planarization` | `Planarization` | `applyPlanarization()` | `stop`: `lowestPlane`(默认) / `onMaterial`(预留) | 对应 `Polish`；过抛量挂停止后动作 |
+| Deposition（沉积） | `deposition` | `Deposition` | `applyDeposition()` | `mode`: `conformal`(默认) / `planarizing`(预留) | 父工艺组；对应 `Deposit`；`strip` 保留（vlib 无直接对应，流程语义见 §7.1） |
+| Deposition（沉积） | `deposition.conformal` / `deposition.planar` | `Deposition` | `applyDeposition()` | — | 共形 / 平面沉积；`smoothing`/`straight`/`visibility` 为预留（`available=false`） |
+| Deposition（沉积） | `coat` | `Coat` | `applyCoat()` | — | Resist Coat 涂光刻胶；语义 = 光刻胶的平面化沉积（§7.1 已对齐 vlib `Deposit.type=planarizing`） |
+| Lithography（光刻） | `exposure` | `Exposure` | `applyExposure()` | `imaging`: `mockTemplate`(默认) / `rcwa`(预留) | 父工艺组；对应 `ExposeMaterial` 的 `mask`+`lithography` 子树 |
+| Etch（刻蚀） | `etch` / `etch.basic` / `etch.straight` / `etch.taper` | `Etch` | `applyEtch()` | Basic 带 `profile`: `straight` / `taper`(默认) | 父工艺组 `etch`（旧工程/旧库 typeId 解析到默认子工艺 `etch.basic`）；Straight/Taper 共用同一 schema 仅轮廓默认值不同；对齐 Coventor 命名 |
+| Etch（刻蚀） | `etch.profile` / `etch.sweep` / `etch.crystal` / `etch.multi` | — | — | — | 预留（`available=false`），对齐 Coventor；P3 整族接入 |
+| CMP（化学机械抛光） | `planarization` | `Planarization` | — | — | 父工艺组，仅组织层级，不可实例化；命名对齐 Coventor vlib 的 `CMP` |
+| CMP（化学机械抛光） | `planarization.reference` | `Planarization` | `applyPlanarization()` | — | Reference CMP（参考面停止）：最低顶面参考停止；对应旧 `stop=lowestPlane` |
+| CMP（化学机械抛光） | `planarization.stopping` | `Planarization` | `applyPlanarization()` | — | Stopping CMP（停止层抛光）：指定材料层停止；对应旧 `stop=onMaterial` |
+| Doping（掺杂） | `doping.implant` / `doping.diffusion` | — | — | — | 预留（`available=false`），对齐 Coventor `Doping / Implant / Diffusion`；P3 整族接入 |
 
 【设计】`LithographyParameters`/`applyLithography` 不注册为工艺条目（遗留 API，涂胶+曝光已替代）；`EtchParameters.resistLoss` 升格为 `etch` schema 正式参数（默认 1，见 §6.4），消除"结构体有、UI 无"的暗参数。
 
@@ -141,13 +148,20 @@
 | `depthNonuniformity` | 深度非均匀性 | P | Double / % | 8.0 | **vlib 无**——Mock 统计参数，保留 |
 | `sidewallRoughness` | 侧壁粗糙度 | G | Double / nm | 25.0 | **vlib 无**（edgeNoise 仅挂曝光）——Mock 统计参数，保留 |
 
-#### `planarization` — 平坦化
+#### `planarization.reference` — Reference（参考面）
 
-| key | 标签 | 类别 | 类型/单位 | 默认 | vlib |
+| key | 标签 | 类别 | 类型/单位 | 默认 | 说明 |
 |-----|------|------|----------|------|------|
-| `stop` | 停止规则 | P | Enum: lowestPlane/onMaterial | lowestPlane | `Polish.type`；变体键 |
-| `overPolish` | 过抛深度 | G | Int / nm | 0 | `Polish.type=stopOnMaterial.overpolish` |
-| *(预留)* `dishing` | 碟形凹陷 | G | Double / nm | 0 | `Polish.dishing`（简化版，P1） |
+| `overPolish` | 过抛深度 | G | Int / nm | 0 | 到达最低顶面参考平面后的追加去除量 |
+| `dishing` | 碟形凹陷 | G | Double / nm | 0 | `Polish.dishing`（简化版） |
+
+#### `planarization.stopping` — Stopping（材料停止）
+
+| key | 标签 | 类别 | 类型/单位 | 默认 | 说明 |
+|-----|------|------|----------|------|------|
+| `stopMaterial` | 停止层材料 | M | MaterialRef | 2 | 仅 Stopping 持有，Reference 不显示该参数 |
+| `overPolish` | 过抛深度 | G | Int / nm | 0 | 到达停止层后的追加去除量 |
+| `dishing` | 碟形凹陷 | G | Double / nm | 0 | `Polish.dishing`（简化版） |
 
 【设计】所有键名与 `defaultParameters()` 现状**逐字一致**（`material/thickness/strip/resist/source/wavelength/dose/sidewallAngle/edgeRoughness/pattern/pitch/opening/target/depth/depthNonuniformity/sidewallRoughness/overPolish`），新增键只有变体键与 `resistLoss`——WHY：工程 JSON v1 无需数据迁移即可读写。
 
@@ -182,7 +196,9 @@ struct ProcessTypeDefinition {
     WorkflowStepType legacyType; // 枚举兼容（过渡期）
     QString family;              // "刻蚀"（调色板分组）
     QString defaultName;         // 条目默认显示名
-    QString variantKey;          // 可空；"profile" / "mode" / "imaging" / "stop"
+    QString parentTypeId;        // 可空；所属父工艺
+    bool isGroup = false;        // 父工艺只分组，不生成条目或节点
+    QString variantKey;          // 可空；"profile" / "mode" / "imaging"
     QVector<VariantBranch> branches;
     QVector<ParamSchema> params;
 };
@@ -265,15 +281,16 @@ processLibrary/v2/entries/<entryId>/params/<key>  QVariant
 
 ### 7.3 兼容规则（读取）
 
-1. 有 `typeId` 按 `typeId`；否则按 `type` int 映射 legacy 枚举。
+1. 有 `typeId` 按 `typeId`；否则按 `type` int 映射 legacy 枚举（父工艺映射到默认子工艺）。
 2. 参数缺变体键（如 `profile`）→ 取该类型默认分支；分支外的既有键（如 `sidewallAngle` 在 `straight` 下）保留存储不生效。
-3. `format/version`（`LithoProProject`/1）不升版；新字段全部可选。【设计】WHY：升 version 会触发旧版本拒载，而本次是加字段不是改语义。
+3. 旧 `typeId=planarization`：按 `parameters.stop` 迁移——`onMaterial` → `planarization.stopping`，其余/缺省 → `planarization.reference`；QSettings v2 旧条目采用同一规则，并补齐另一个内置子工艺。
+4. `format/version`（`LithoProProject`/1）不升版；新字段全部可选。【设计】WHY：升 version 会触发旧版本拒载，而本次是加字段不是改语义。
 
 ## 8. UI 设计
 
 ### 8.1 「库 → 工艺库」对话框（升级现有 `configureProcessLibrary()`）
 
-表格列：`启用 | 显示名称 | 工艺类型 | 预设参数摘要 | 操作`。
+树形视图（对齐 Coventor Process Library）：顶层 = 工艺族节点（加粗、显示"共 N 项"），子节点 = 工艺项条目；列：`启用 | 显示名称 | 工艺类型 | 预设参数摘要`。预留项（`available=false`）在树内置灰显示"· 预留"，不进工作台、不可实例化。
 
 - **新建工艺项**：选工艺类型 → schema 驱动表单编辑预设 → 生成 `entryId`（如 `etch.custom-1`）。
 - **复制**：基于已有条目生成新条目（同类型多预设的主路径）。
@@ -305,7 +322,7 @@ processLibrary/v2/entries/<entryId>/params/<key>  QVariant
 | 阶段 | 内容 | 验收 |
 |------|------|------|
 | **P0 行为等价重构** | `ProcessLibrary` 类型表 + 条目模型落地；QSettings v2 + v1 迁移；对话框/调色板按条目；节点编辑器 schema 驱动（控件与现在一致）；工程 JSON 双写 `typeId`；`resistLoss` 入 schema | 现有 demo 工程加载/保存/仿真结果逐位一致；`tests/test_processmodel.cpp` 原样通过 |
-| **P1 变体层显式化 + 低成本语义补强** | `etch.profile`/`deposition.mode`/`planarization.stop` 显式分支；吸收 vlib 小成本项：`dimensionalBias`、`maskShift`、`edgeNoise.noiseType/corrLength/seed`、`Polish.dishing`（简化曲线） | 变体切换不丢分支外参数；新参数有默认值且旧行为不变 |
+| **P1 变体层显式化 + 低成本语义补强** | `etch.profile`/`deposition.mode` 显式分支；平坦化拆为 `Reference`/`Stopping` 独立子工艺；吸收 vlib 小成本项：`dimensionalBias`、`maskShift`、`edgeNoise.noiseType/corrLength/seed`、`Polish.dishing`（简化曲线） | 子工艺参数集独立；变体切换不丢分支外参数；新参数有默认值且旧行为不变 |
 | **P2 lithorcwa 接入**（见 `doc/litho-optical-integration.md`） | `exposure.imaging=rcwa` 分支：NA、σ 照明、偏振、Defocus、缩小倍率、浸没；QProcess 桥接参数进 schema 的"工艺物理"组；侧壁角/LER 仍归 Mock 显影 | RCWA 强度图阈值化替换 `applyExposure()` 掩膜来源；`Snapshot` 契约不变 |
 | **P3 新族扩展位** | 按 §4 同构规则引入：掺杂/扩散族（`Implant`/`Diffusion`）、量测族（`Metrology` 与 `MeasurementRuler` 打通）、晶圆操作族（`WaferOperations` 简单版） | 每族引入 = 新 `ProcessTypeDefinition` + 求解器函数，不动库框架 |
 

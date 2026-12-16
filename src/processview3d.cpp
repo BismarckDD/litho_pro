@@ -47,7 +47,9 @@ void main()
         return;
     }
     vec3 lightDirection = normalize(vec3(-0.45, -0.65, 1.0));
-    float diffuse = max(dot(normalize(normal), lightDirection), 0.0);
+    vec3 shadingNormal = normalize(normal);
+    if (!gl_FrontFacing) shadingNormal = -shadingNormal;
+    float diffuse = max(dot(shadingNormal, lightDirection), 0.0);
     float illumination = 0.48 + 0.52 * diffuse;
     vec3 shaded = color.rgb * illumination;
     fragmentColor = vec4(shaded, color.a);
@@ -156,11 +158,42 @@ void ProcessView3D::cancelRulerPlacement()
     if (wasPlacing && rulerPlacementEnded) rulerPlacementEnded();
 }
 
+QMatrix4x4 ProcessView3D::computeMvp(QMatrix4x4* viewOut) const
+{
+    QMatrix4x4 projection;
+    const float aspect = height() > 0 ? static_cast<float>(width()) / height() : 1.0f;
+    projection.perspective(36.0f, aspect, 0.005f, 50.0f);
+
+    // 旋转放进 view 并绕 m_target 进行；m_target 为零时与旧版 P*T*R_model 逐位一致。
+    QMatrix4x4 view;
+    view.translate(0.0f, 0.0f, -m_distance);
+    view.rotate(m_pitch, 1.0f, 0.0f, 0.0f);
+    view.rotate(m_yaw, 0.0f, 0.0f, 1.0f);
+    view.translate(-m_target.x(), -m_target.y(), -m_target.z());
+    if (viewOut) *viewOut = view;
+    return projection * view;
+}
+
 void ProcessView3D::resetCamera()
 {
     m_yaw = -38.0f;
     m_pitch = -58.0f;
     m_distance = 4.8f;
+    m_target = QVector3D();
+    update();
+}
+
+void ProcessView3D::enterInternalView()
+{
+    const VoxelGrid& grid = m_snapshot.grid;
+    if (grid.width() <= 0) return;
+    const float scale = 2.85f / static_cast<float>(std::max(grid.width(), grid.depth()));
+    const float zOffset = -0.72f;
+    m_target = QVector3D(0.0f, 0.0f, zOffset + 0.5f * grid.height() * scale);
+    // 0.75 < 结构半高约 1.07，相机落在几何中心附近的实体内部。
+    m_distance = 0.75f;
+    m_yaw = -38.0f;
+    m_pitch = -58.0f;
     update();
 }
 
@@ -168,10 +201,10 @@ void ProcessView3D::initializeGL()
 {
     initializeOpenGLFunctions();
     glEnable(GL_DEPTH_TEST);
-    glEnable(GL_CULL_FACE);
+    // 内窥视角要看到外壳背面，法线在 fragment shader 用 gl_FrontFacing 翻转。
+    glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glCullFace(GL_BACK);
     glClearColor(0.045f, 0.061f, 0.083f, 1.0f);
 
     if (!m_program.addShaderFromSourceCode(QOpenGLShader::Vertex, VertexShader)
@@ -214,32 +247,22 @@ void ProcessView3D::paintGL()
 
     if (!m_glReady || m_vertexCount == 0) return;
 
-    QMatrix4x4 projection;
-    const float aspect = height() > 0 ? static_cast<float>(width()) / height() : 1.0f;
-    projection.perspective(36.0f, aspect, 0.05f, 50.0f);
-
     QMatrix4x4 view;
-    view.translate(0.0f, 0.0f, -m_distance);
-
-    QMatrix4x4 model;
-    model.rotate(m_pitch, 1.0f, 0.0f, 0.0f);
-    model.rotate(m_yaw, 0.0f, 0.0f, 1.0f);
-
+    const QMatrix4x4 mvp = computeMvp(&view);
     m_program.bind();
-    const QMatrix4x4 mvp = projection * view * model;
     m_axesMvp = mvp;
     m_program.setUniformValue("mvp", mvp);
-    m_program.setUniformValue("normalMatrix", model.normalMatrix());
+    // view 只含刚体变换，其 normalMatrix 与旧版 model.normalMatrix() 相同。
+    m_program.setUniformValue("normalMatrix", view.normalMatrix());
     m_program.setUniformValue("unlit", false);
     m_vertexArray.bind();
     glDrawArrays(GL_TRIANGLES, 0, m_meshVertexCount);
     if (m_rulerVertexCount > 0) {
         glDisable(GL_DEPTH_TEST);
-        glDisable(GL_CULL_FACE);
         m_program.setUniformValue("unlit", true);
         glDrawArrays(GL_TRIANGLES, m_meshVertexCount, m_rulerVertexCount);
         m_program.setUniformValue("unlit", false);
-        glEnable(GL_CULL_FACE);
+        // 不重新启用 GL_CULL_FACE：内窥模式依赖全局双面渲染。
         glEnable(GL_DEPTH_TEST);
     }
     m_vertexArray.release();
@@ -286,7 +309,9 @@ void ProcessView3D::drawAxesOverlay(QPainter& painter, const QMatrix4x4& mvp) co
          QVector3D(0, 0, grid.height())}
     }};
     QPointF origin;
-    if (!project(localPoint(0, 0, 0), &origin)) return;
+    // 内部视角下原点可能落在相机后方（clip.w <= 0）。旧逻辑会直接 return，
+    // 导致整组坐标轴消失；改为逐轴寻找可见起点。
+    const bool originVisible = project(localPoint(0, 0, 0), &origin);
     QFont tickFont = painter.font();
     tickFont.setPointSize(8);
     painter.setFont(tickFont);
@@ -297,19 +322,35 @@ void ProcessView3D::drawAxesOverlay(QPainter& painter, const QMatrix4x4& mvp) co
         QPointF end;
         if (!project(localPoint(axis.endVoxel.x(), axis.endVoxel.y(), axis.endVoxel.z()), &end))
             continue;
+        QPointF axisStart = origin;
+        if (!originVisible) {
+            bool foundStart = false;
+            for (int voxel = 0; voxel <= axis.extent; voxel += tickStepVoxels) {
+                QVector3D tickVoxel;
+                if (axisIndex == 0) tickVoxel.setX(voxel);
+                else if (axisIndex == 1) tickVoxel.setY(voxel);
+                else tickVoxel.setZ(voxel);
+                if (project(localPoint(tickVoxel.x(), tickVoxel.y(), tickVoxel.z()),
+                            &axisStart)) {
+                    foundStart = true;
+                    break;
+                }
+            }
+            if (!foundStart) continue;
+        }
         painter.setPen(QPen(QColor(4, 8, 13, 210), 5.5, Qt::SolidLine, Qt::RoundCap));
-        painter.drawLine(origin, end);
+        painter.drawLine(axisStart, end);
         painter.setPen(QPen(axis.color, 2.6, Qt::SolidLine, Qt::RoundCap));
-        painter.drawLine(origin, end);
+        painter.drawLine(axisStart, end);
 
-        QPointF direction = end - origin;
+        QPointF direction = end - axisStart;
         const qreal directionLength = std::hypot(direction.x(), direction.y());
         if (directionLength < 1.0) continue;
         const QPointF axisDirection(direction.x() / directionLength,
                                     direction.y() / directionLength);
         QPointF normal(-axisDirection.y(), axisDirection.x());
         const QPointF viewCenter(width() * 0.5, height() * 0.5);
-        const QPointF axisMiddle = 0.5 * (origin + end);
+        const QPointF axisMiddle = 0.5 * (axisStart + end);
         if (QPointF::dotProduct(normal, viewCenter - axisMiddle) < 0.0) normal = -normal;
         for (int voxel = 0; voxel <= axis.extent; voxel += tickStepVoxels) {
             QVector3D tickVoxel;
@@ -372,18 +413,35 @@ void ProcessView3D::mousePressEvent(QMouseEvent* event)
 void ProcessView3D::mouseMoveEvent(QMouseEvent* event)
 {
     if (m_placementRulerIndex >= 0) return;
-    if (!(event->buttons() & Qt::LeftButton)) return;
     const QPoint current = event->position().toPoint();
     const QPoint delta = current - m_lastMousePosition;
     m_lastMousePosition = current;
-    m_yaw += delta.x() * 0.55f;
-    m_pitch = std::clamp(m_pitch + delta.y() * 0.45f, -85.0f, -8.0f);
+    const Qt::MouseButtons buttons = event->buttons();
+    if (buttons & (Qt::MiddleButton | Qt::RightButton)) {
+        // 平移焦点：把屏幕位移沿相机的右/上方向映射回模型空间。
+        QMatrix4x4 rotation;
+        rotation.rotate(m_pitch, 1.0f, 0.0f, 0.0f);
+        rotation.rotate(m_yaw, 0.0f, 0.0f, 1.0f);
+        const QMatrix4x4 inverseRotation = rotation.inverted();
+        const QVector3D right = inverseRotation.mapVector(QVector3D(1.0f, 0.0f, 0.0f));
+        const QVector3D up = inverseRotation.mapVector(QVector3D(0.0f, 1.0f, 0.0f));
+        const float panScale = m_distance * 0.0016f;
+        m_target -= right * (delta.x() * panScale);
+        m_target += up * (delta.y() * panScale);
+    } else if (buttons & Qt::LeftButton) {
+        m_yaw += delta.x() * 0.55f;
+        // 允许仰视；±88° 避免视线与 up 向量平行时矩阵退化。
+        m_pitch = std::clamp(m_pitch + delta.y() * 0.45f, -88.0f, 88.0f);
+    } else {
+        return;
+    }
     update();
 }
 
 void ProcessView3D::wheelEvent(QWheelEvent* event)
 {
-    m_distance = std::clamp(m_distance - event->angleDelta().y() / 600.0f, 2.7f, 9.0f);
+    // 下限放进包围球内部，相机才能真正进入结构体。
+    m_distance = std::clamp(m_distance - event->angleDelta().y() / 600.0f, 0.05f, 9.0f);
     update();
     event->accept();
 }
@@ -409,16 +467,8 @@ bool ProcessView3D::pickVoxel(const QPoint& widgetPosition, QVector3D* centerNm)
     if (!centerNm || width() <= 0 || height() <= 0 || m_snapshot.grid.width() <= 0)
         return false;
 
-    QMatrix4x4 projection;
-    const float aspect = static_cast<float>(width()) / static_cast<float>(height());
-    projection.perspective(36.0f, aspect, 0.05f, 50.0f);
-    QMatrix4x4 view;
-    view.translate(0.0f, 0.0f, -m_distance);
-    QMatrix4x4 model;
-    model.rotate(m_pitch, 1.0f, 0.0f, 0.0f);
-    model.rotate(m_yaw, 0.0f, 0.0f, 1.0f);
     bool invertible = false;
-    const QMatrix4x4 inverse = (projection * view * model).inverted(&invertible);
+    const QMatrix4x4 inverse = computeMvp().inverted(&invertible);
     if (!invertible) return false;
 
     const float ndcX = 2.0f * widgetPosition.x() / static_cast<float>(width()) - 1.0f;
@@ -447,7 +497,10 @@ bool ProcessView3D::pickVoxel(const QPoint& widgetPosition, QVector3D* centerNm)
     direction /= rayLength;
 
     constexpr float step = 0.025f;
-    for (float distance = 0.0f; distance <= rayLength; distance += step) {
+    // rayStart/rayEnd 已换算成体素坐标。相机在实体内部时跳过近处 1.5 voxel，
+    // 否则点选总命中相机脚下；外部视角最近表面约 4.7 voxel，不受影响。
+    constexpr float startOffsetVoxels = 1.5f;
+    for (float distance = startOffsetVoxels; distance <= rayLength; distance += step) {
         const QVector3D point = rayStart + direction * distance;
         const int x = static_cast<int>(std::floor(point.x()));
         const int y = static_cast<int>(std::floor(point.y()));
@@ -537,8 +590,14 @@ void ProcessView3D::rebuildMesh()
                 QColor color = materialColor(materialId);
                 color.setAlphaF(std::clamp(m_materialOpacity.value(materialId, 1.0), 0.0, 1.0));
                 for (const FaceDefinition& face : faces) {
-                    if (voxelVisible(x + face.dx, y + face.dy, z + face.dz)) {
-                        continue;
+                    const int nx = x + face.dx;
+                    const int ny = y + face.dy;
+                    const int nz = z + face.dz;
+                    if (voxelVisible(nx, ny, nz)) {
+                        const int neighborId = grid.materialAt(nx, ny, nz);
+                        if (neighborId == materialId) continue;   // 同质内部仍不生成
+                        // 异质界面只由 ID 较小的一侧生成，避免两张共面三角形 z-fighting。
+                        if (neighborId < materialId) continue;
                     }
                     std::array<QVector3D, 4> corners;
                     for (int i = 0; i < 4; ++i) {

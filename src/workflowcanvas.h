@@ -8,7 +8,7 @@
 
 #include <functional>
 
-enum class WorkflowStepType { Substrate, Deposition, Coat, Exposure, Etch, Planarization };
+enum class WorkflowStepType { Substrate, Deposition, Coat, Exposure, Etch, Planarization, Doping };
 enum class CanvasInteractionMode { Pan, Select };
 
 class WorkflowNodeItem final : public QGraphicsRectItem {
@@ -21,6 +21,13 @@ public:
     void setParameters(const QVariantMap& parameters) { m_parameters = parameters; update(); }
     QString title() const { return m_title; }
     QString basicProperties() const;
+    QString typeId() const { return m_typeId; }
+    QString entryId() const { return m_entryId; }
+    void setLibraryIds(QString typeId, QString entryId)
+    {
+        m_typeId = std::move(typeId);
+        m_entryId = std::move(entryId);
+    }
     QPointF inputPort() const { return mapToScene(rect().left(), rect().center().y()); }
     QPointF outputPort() const { return mapToScene(rect().right(), rect().center().y()); }
 
@@ -33,14 +40,17 @@ private:
     WorkflowStepType m_type;
     QString m_title;
     QVariantMap m_parameters;
+    QString m_typeId;
+    QString m_entryId;
 };
 
 class ProcessPaletteList final : public QListWidget {
 public:
     explicit ProcessPaletteList(QWidget* parent = nullptr);
-    void addProcess(WorkflowStepType type, const QString& title);
-    std::function<void(WorkflowStepType, const QPoint&)> processReleased;
-    std::function<QString(WorkflowStepType)> processTitle;
+    void addProcess(const QString& entryId, WorkflowStepType type, const QString& title);
+    void addFamilyHeader(const QString& family);
+    std::function<void(const QString&, const QPoint&)> processReleased;
+    std::function<QString(const QString&)> processTitle;
 
 protected:
     void mousePressEvent(QMouseEvent* event) override;
@@ -48,11 +58,13 @@ protected:
     void mouseReleaseEvent(QMouseEvent* event) override;
 
 private:
-    void beginProcessDrag(WorkflowStepType type, const QPoint& globalPosition);
+    void beginProcessDrag(const QString& entryId, WorkflowStepType type,
+                          const QPoint& globalPosition);
     void moveProcessPreview(const QPoint& globalPosition);
     void finishProcessDrag(const QPoint& globalPosition);
 
     QWidget* m_dragPreview = nullptr;
+    QString m_dragEntryId;
     WorkflowStepType m_dragType = WorkflowStepType::Deposition;
     bool m_draggingProcess = false;
     bool m_cursorOverridden = false;
@@ -71,7 +83,8 @@ public:
     explicit WorkflowCanvas(QWidget* parent = nullptr);
 
     WorkflowNodeItem* addNode(WorkflowStepType type, const QString& title,
-                              const QVariantMap& parameters, QPointF position = {});
+                              const QVariantMap& parameters, QPointF position = {},
+                              const QString& typeId = {}, const QString& entryId = {});
     QList<WorkflowNodeItem*> nodesInOrder() const;
     WorkflowNodeItem* selectedNode() const;
     const QList<Connection>& connections() const { return m_connections; }

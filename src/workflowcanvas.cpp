@@ -1,5 +1,7 @@
 #include "workflowcanvas.h"
 
+#include "processlibrary.h"
+
 #include <QApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -51,7 +53,7 @@ QString paletteNodeTitle(WorkflowStepType type)
     case WorkflowStepType::Coat: return QStringLiteral("涂光刻胶");
     case WorkflowStepType::Exposure: return QStringLiteral("曝光（光源与掩膜）");
     case WorkflowStepType::Etch: return QStringLiteral("刻蚀");
-    case WorkflowStepType::Planarization: return QStringLiteral("平坦化");
+    case WorkflowStepType::Planarization: return QStringLiteral("CMP（化学机械抛光）");
     }
     return QStringLiteral("工艺节点");
 }
@@ -126,6 +128,10 @@ QRectF WorkflowNodeItem::boundingRect() const
 
 QString WorkflowNodeItem::basicProperties() const
 {
+    if (!m_typeId.isEmpty()) {
+        const QString summary = ProcessLibrary::basicPropertiesFor(m_typeId, m_parameters);
+        if (!summary.isEmpty()) return summary;
+    }
     switch (m_type) {
     case WorkflowStepType::Substrate:
         return QStringLiteral("材料 #%1  ·  %2 nm")
@@ -210,10 +216,12 @@ ProcessPaletteList::ProcessPaletteList(QWidget* parent) : QListWidget(parent)
     setIconSize(QSize(196, 112));
 }
 
-void ProcessPaletteList::addProcess(WorkflowStepType type, const QString& title)
+void ProcessPaletteList::addProcess(const QString& entryId, WorkflowStepType type,
+                                    const QString& title)
 {
     auto* item = new QListWidgetItem;
-    item->setData(Qt::UserRole, static_cast<int>(type));
+    item->setData(Qt::UserRole, entryId);
+    item->setData(Qt::UserRole + 1, static_cast<int>(type));
     item->setSizeHint(QSize(208, 116));
     addItem(item);
 
@@ -224,14 +232,28 @@ void ProcessPaletteList::addProcess(WorkflowStepType type, const QString& title)
     setItemWidget(item, card);
 }
 
+void ProcessPaletteList::addFamilyHeader(const QString& family)
+{
+    auto* item = new QListWidgetItem(family);
+    item->setFlags(Qt::NoItemFlags);
+    item->setData(Qt::UserRole, QString());
+    item->setSizeHint(QSize(208, 26));
+    QFont font = item->font();
+    font.setBold(true);
+    item->setFont(font);
+    addItem(item);
+}
+
 void ProcessPaletteList::mousePressEvent(QMouseEvent* event)
 {
     QListWidget::mousePressEvent(event);
     if (event->button() != Qt::LeftButton) return;
     QListWidgetItem* item = itemAt(event->position().toPoint());
     if (!item) return;
-    const auto type = static_cast<WorkflowStepType>(item->data(Qt::UserRole).toInt());
-    beginProcessDrag(type, event->globalPosition().toPoint());
+    const QString entryId = item->data(Qt::UserRole).toString();
+    if (entryId.isEmpty()) return;
+    const auto type = static_cast<WorkflowStepType>(item->data(Qt::UserRole + 1).toInt());
+    beginProcessDrag(entryId, type, event->globalPosition().toPoint());
     event->accept();
 }
 
@@ -257,14 +279,16 @@ void ProcessPaletteList::mouseReleaseEvent(QMouseEvent* event)
     event->accept();
 }
 
-void ProcessPaletteList::beginProcessDrag(WorkflowStepType type, const QPoint& globalPosition)
+void ProcessPaletteList::beginProcessDrag(const QString& entryId, WorkflowStepType type,
+                                          const QPoint& globalPosition)
 {
     if (m_draggingProcess) finishProcessDrag(globalPosition);
+    m_dragEntryId = entryId;
     m_dragType = type;
     m_draggingProcess = true;
 
     const QPixmap preview = processDragPreview(
-        type, processTitle ? processTitle(type) : paletteNodeTitle(type));
+        type, processTitle ? processTitle(entryId) : paletteNodeTitle(type));
     auto* previewLabel = new QLabel;
     previewLabel->setAttribute(Qt::WA_TranslucentBackground);
     previewLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -292,7 +316,7 @@ void ProcessPaletteList::moveProcessPreview(const QPoint& globalPosition)
 void ProcessPaletteList::finishProcessDrag(const QPoint& globalPosition)
 {
     if (!m_draggingProcess) return;
-    const WorkflowStepType type = m_dragType;
+    const QString entryId = m_dragEntryId;
     m_draggingProcess = false;
     if (m_dragPreview) {
         m_dragPreview->hide();
@@ -303,7 +327,7 @@ void ProcessPaletteList::finishProcessDrag(const QPoint& globalPosition)
         QApplication::restoreOverrideCursor();
         m_cursorOverridden = false;
     }
-    if (processReleased) processReleased(type, globalPosition);
+    if (processReleased) processReleased(entryId, globalPosition);
 }
 
 WorkflowCanvas::WorkflowCanvas(QWidget* parent) : QGraphicsView(parent)
@@ -328,9 +352,13 @@ WorkflowCanvas::WorkflowCanvas(QWidget* parent) : QGraphicsView(parent)
 }
 
 WorkflowNodeItem* WorkflowCanvas::addNode(WorkflowStepType type, const QString& title,
-                                          const QVariantMap& parameters, QPointF position)
+                                          const QVariantMap& parameters, QPointF position,
+                                          const QString& typeId, const QString& entryId)
 {
     auto* node = new WorkflowNodeItem(type, title, parameters);
+    node->setLibraryIds(
+        typeId.isEmpty() ? ProcessLibrary::typeIdForLegacy(static_cast<int>(type)) : typeId,
+        entryId);
     m_scene->addItem(node);
     if (m_interactionMode == CanvasInteractionMode::Pan) {
         node->setFlag(QGraphicsItem::ItemIsSelectable, false);
